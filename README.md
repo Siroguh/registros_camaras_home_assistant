@@ -29,8 +29,9 @@ formatos de cola retirados. Para sustituir una instalación de desarrollo descar
 retira su entrada y crea una nueva con los pasos anteriores; revisa después el
 `entry_id` configurado en las tarjetas. Los formatos no soportados se rechazan.
 Si necesitas investigar una cola pendiente antes de reiniciar su configuración,
-detén HA y guarda una copia de su índice `.storage/registros_camaras.updates.<entry_id>`
-y del directorio `.storage/registros_camaras.updates.<entry_id>.files` juntos.
+detén HA y guarda una copia completa de `.storage`, sin excluir ningún archivo
+asociado a la entrada. Así se conservan juntos el índice y todos los archivos que
+referencia, incluidos los que estén directamente en `.storage` y los subdirectorios.
 No edites versiones, UUID, destinos ni payloads para forzar su aceptación.
 La recuperación normal de una cola actual conserva estos archivos; un problema
 de red no requiere crear otra entrada ni borrar su almacenamiento.
