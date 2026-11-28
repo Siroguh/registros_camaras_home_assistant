@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from homeassistant.const import CONF_URL, EVENT_HOMEASSISTANT_FINAL_WRITE
 from homeassistant.core import CoreState, HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, UnsupportedStorageVersionError
 from homeassistant.helpers.storage import Store
 
 from .api import IncompatibleApi, decode_sensor_stream, decode_snapshot, normalize_url
@@ -65,6 +65,17 @@ def validate_row(row) -> None:
         require(row["value"] is None)
 
 
+class UnsupportedQueueVersion(HomeAssistantError):
+    """The persisted queue format is not supported by this installation."""
+
+
+class QueueStore(Store):
+    """Reject version changes through Store's migration hook without rewriting data."""
+
+    async def _async_migrate_func(self, old_major_version, old_minor_version, old_data):
+        raise UnsupportedQueueVersion("Unsupported sensor queue version")
+
+
 class UpdateStore:
     """Use Store's atomic files, versioning, executor and final-write lifecycle."""
 
@@ -84,7 +95,7 @@ class UpdateStore:
 
     def make_store(self, key: str | None = None) -> Store:
         if key is None or key == self.key:
-            return Store(
+            return QueueStore(
                 self.hass,
                 2,
                 self.key,
@@ -92,7 +103,7 @@ class UpdateStore:
                 atomic_writes=True,
                 serialize_in_event_loop=False,
             )
-        return Store(
+        return QueueStore(
             self.hass,
             1,
             key,
@@ -113,7 +124,16 @@ class UpdateStore:
             await self.restore(value)
             self.cache_key = value.get("cache_key")
             if self.cache_key:
-                cached = await self.make_store(self.cache_key).async_load()
+                try:
+                    cached = await self.make_store(self.cache_key).async_load()
+                except (
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                    UnsupportedQueueVersion,
+                    UnsupportedStorageVersionError,
+                ):
+                    cached = None
                 if valid := self.validate_cache(cached):
                     # Keep the original file until the next verified commit rewrites
                     # any rejected part. A bad snapshot must not delete a valid manifest.
@@ -440,7 +460,9 @@ class UpdateStore:
                         # exact live observation supersedes only unfrozen history,
                         # even when the payload differs solely in transport mode.
                         if key in frozen:
-                            raise HomeAssistantError("Conflicting frozen sensor report identity")
+                            # This verified overlap is already represented by its
+                            # immutable command; unrelated reports can still persist.
+                            continue
                         replacements[key] = deepcopy(row)
                         known[key] = replacements[key]
                     continue
@@ -481,6 +503,11 @@ class UpdateStore:
 
     async def next_batch(self, centre_id: str) -> dict | None:
         async with self.lock:
+            frozen = list(self.blocked_batches.values())
+            if self.data["batch"] is not None:
+                frozen.append(self.data["batch"])
+            if any(batch["centreId"] != centre_id for batch in frozen):
+                raise HomeAssistantError("Frozen sensor command belongs to another centre")
             if self.data["batch"] is not None:
                 return deepcopy(self.data["batch"])
             if not self.data["rows"]:

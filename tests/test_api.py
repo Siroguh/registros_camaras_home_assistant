@@ -7,6 +7,7 @@ import pytest
 
 from custom_components.registros_camaras.api import (
     AuthenticationError,
+    CannotConnect,
     Conflict,
     IncompatibleApi,
     RegistrosClient,
@@ -370,7 +371,8 @@ async def test_http_contract_and_exact_retries(aiohttp_client, socket_enabled, r
         (403, AuthenticationError),
         (409, Conflict),
         (404, IncompatibleApi),
-        (302, Rejected),
+        (302, CannotConnect),
+        (408, CannotConnect),
     ],
 )
 async def test_error_and_redirect_boundaries(aiohttp_client, socket_enabled, status, error):

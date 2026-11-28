@@ -24,6 +24,17 @@ y añade la integración siguiendo los pasos 3 y 4. La configuración actual usa
 entradas nativas de versión 2; reautenticación cambia la clave y reconfiguración
 cambia la URL conservando el centro.
 
+La versión 2.0 requiere una instalación limpia: no convierte entradas v1 ni
+formatos de cola retirados. Para sustituir una instalación de desarrollo descartable,
+retira su entrada y crea una nueva con los pasos anteriores; revisa después el
+`entry_id` configurado en las tarjetas. Los formatos no soportados se rechazan.
+Si necesitas investigar una cola pendiente antes de reiniciar su configuración,
+detén HA y guarda una copia de su índice `.storage/registros_camaras.updates.<entry_id>`
+y del directorio `.storage/registros_camaras.updates.<entry_id>.files` juntos.
+No edites versiones, UUID, destinos ni payloads para forzar su aceptación.
+La recuperación normal de una cola actual conserva estos archivos; un problema
+de red no requiere crear otra entrada ni borrar su almacenamiento.
+
 La URL debe ser accesible desde HA. Para desarrollo puede ser
 `https://omarchythinkpad.powan-bee.ts.net:1301` mientras `vp run dev` esté activo.
 No uses `localhost` para apuntar a otro ordenador. Se valida TLS y no se siguen

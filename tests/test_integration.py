@@ -157,6 +157,8 @@ async def test_native_service_rejects_unverified_business_receipt(hass, entry, c
         ),
         pytest.param(400, {}, "service_validation_error", id="bad-request"),
         pytest.param(422, {}, "service_validation_error", id="business-validation"),
+        pytest.param(302, {}, "home_assistant_error", id="redirect"),
+        pytest.param(408, {}, "home_assistant_error", id="request-timeout"),
         pytest.param(429, {}, "home_assistant_error", id="rate-limited"),
         pytest.param(500, {}, "home_assistant_error", id="server-failure"),
         pytest.param(503, {}, "home_assistant_error", id="unavailable-server"),

@@ -321,7 +321,11 @@ class RegistrosClient:
                         raise Conflict("Revision changed; refresh and review")
                     if response.status in {404, 405}:
                         raise IncompatibleApi("Endpoint, centre or resource not found")
-                    if response.status == 429 or response.status >= 500:
+                    if (
+                        300 <= response.status < 400
+                        or response.status in {408, 429}
+                        or response.status >= 500
+                    ):
                         raise CannotConnect("Server unavailable; retry commands with the same ID")
                     if not 200 <= response.status < 300:
                         raise Rejected("Operation rejected")

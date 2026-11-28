@@ -352,9 +352,13 @@ async def test_failed_unload_retries_flush_on_homeassistant_shutdown(
 
 
 @pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("damage", ["missing", "missing_data", "invalid_envelope", "minor_version"])
 async def test_missing_cache_recovers_online_without_changing_pending_batch(
-    hass, entry, client, stream_manifest, real_storage, offline
+    hass, entry, client, stream_manifest, real_storage, offline, damage
 ):
+    import json
+    from pathlib import Path
+
     hass.config.external_url = ASSIGNMENT["source"]
     stream_manifest.return_value["assignments"] = [ASSIGNMENT]
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -364,7 +368,19 @@ async def test_missing_cache_recovers_online_without_changing_pending_batch(
     batch = await updates.spool.next_batch("centre")
     cursors = dict(updates.spool.data["cursors"])
     assert await hass.config_entries.async_unload(entry.entry_id)
-    await updates.spool.make_store(updates.spool.cache_key).async_remove()
+    cache = updates.spool.make_store(updates.spool.cache_key)
+    if damage == "missing":
+        await cache.async_remove()
+    else:
+        path = Path(cache.path)
+        envelope = json.loads(await hass.async_add_executor_job(path.read_text))
+        if damage == "missing_data":
+            del envelope["data"]
+        elif damage == "minor_version":
+            envelope["minor_version"] = 2
+        else:
+            envelope = ["invalid"]
+        await hass.async_add_executor_job(path.write_text, json.dumps(envelope))
     if offline:
         client.side_effect = CannotConnect()
         stream_manifest.side_effect = CannotConnect()
@@ -1631,16 +1647,18 @@ async def test_real_storage_full_queue_retries_cache_without_starvation(
     assert updates.snapshot_timer is None
 
 
-@pytest.mark.parametrize("version", [1, 3])
-async def test_unsupported_store_version_is_rejected_without_rewriting(hass, real_storage, version):
+@pytest.mark.parametrize("version,minor", [(1, 1), (3, 1), (2, 0), (2, 2)])
+async def test_unsupported_store_version_is_rejected_without_rewriting(
+    hass, real_storage, version, minor
+):
     from pathlib import Path
 
     from homeassistant.exceptions import HomeAssistantError
 
     spool = UpdateStore(hass, "unsupported-version")
-    await Store(hass, version, spool.key, private=True, atomic_writes=True).async_save(
-        {"rows": [[ASSIGNMENT["source"], sample()]], "batch": None, "cursors": {}}
-    )
+    await Store(
+        hass, version, spool.key, private=True, atomic_writes=True, minor_version=minor
+    ).async_save({"rows": [[ASSIGNMENT["source"], sample()]], "batch": None, "cursors": {}})
     path = Path(spool.store.path)
     before = await hass.async_add_executor_job(path.read_bytes)
     with pytest.raises(HomeAssistantError):
@@ -2217,7 +2235,8 @@ async def test_missing_unit_live_promotion_write_failure_preserves_retry(
     assert await reopened.size() == 0
 
 
-async def test_missing_unit_overlap_cannot_rewrite_frozen_history(hass, real_storage):
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_missing_unit_overlap_cannot_rewrite_frozen_history(hass, real_storage, blocked):
     from homeassistant.exceptions import HomeAssistantError
 
     spool = UpdateStore(hass, "frozen-history")
@@ -2225,17 +2244,43 @@ async def test_missing_unit_overlap_cannot_rewrite_frozen_history(hass, real_sto
     history = {**sample(), "mode": "history", "unit": "", "status": "unavailable", "value": None}
     await spool.append([(ASSIGNMENT["source"], history)])
     frozen = await spool.next_batch("centre")
+    if blocked:
+        await spool.block(frozen["commandId"], "assignment_window")
     # Non-numeric history is already eligible; a later unit enrichment cannot
     # alter the payload owned by its current frozen command.
-    with pytest.raises(HomeAssistantError, match="frozen"):
-        await spool.append([(ASSIGNMENT["source"], {**history, "mode": "live", "unit": "°C"})])
+    healthy = {**sample(1), "assignmentId": "healthy"}
+    await spool.append(
+        [
+            (ASSIGNMENT["source"], {**history, "mode": "live", "unit": "°C"}),
+            (ASSIGNMENT["source"], healthy),
+        ]
+    )
+    with pytest.raises(HomeAssistantError, match="Conflicting sensor report identity"):
+        await spool.append(
+            [(ASSIGNMENT["source"], {**history, "mode": "live", "status": "invalid"})]
+        )
     restored = UpdateStore(hass, "frozen-history")
     await restored.initialize()
-    assert await restored.next_batch("centre") == frozen
-    assert restored.data["rows"] == [[ASSIGNMENT["source"], history]]
+    assert restored.data["rows"] == [
+        [ASSIGNMENT["source"], history],
+        [ASSIGNMENT["source"], healthy],
+    ]
+    if blocked:
+        assert list(restored.blocked_batches.values()) == [frozen]
+    else:
+        assert await restored.next_batch("centre") == frozen
+        await restored.acknowledge(frozen["commandId"])
+    healthy_batch = await restored.next_batch("centre")
+    assert healthy_batch["readings"] == [healthy]
+    reopened = UpdateStore(hass, "frozen-history")
+    await reopened.initialize()
+    assert await reopened.next_batch("centre") == healthy_batch
 
 
-async def test_snapshot_cache_requires_matching_store_destination(hass, entry, raw, real_storage):
+@pytest.mark.parametrize("damage", ["destination", "batch_centre", "blocked_centre"])
+async def test_snapshot_cache_requires_matching_store_destination(
+    hass, entry, raw, real_storage, damage
+):
     from homeassistant.exceptions import HomeAssistantError
 
     updates = Updates(hass, entry, AsyncMock())
@@ -2245,11 +2290,34 @@ async def test_snapshot_cache_requires_matching_store_destination(hass, entry, r
     await spool.append([(ASSIGNMENT["source"], sample())])
     frozen = await spool.next_batch(entry.data["centre_id"])
     await spool.cache(snapshot=raw, manifest=manifest())
+    if damage == "blocked_centre":
+        await spool.block(frozen["commandId"], "assignment_window")
     metadata = await spool.store.async_load()
-    metadata["destination"] = "a" * 64
+    if damage == "destination":
+        metadata["destination"] = "a" * 64
+    elif damage == "batch_centre":
+        metadata["batch"]["centreId"] = "another-centre"
+    else:
+        blocked_store = spool.make_store(metadata["blocked"][0]["key"])
+        blocked = await blocked_store.async_load()
+        blocked["centreId"] = "another-centre"
+        await blocked_store.async_save(blocked)
     await spool.store.async_save(metadata)
     restored = UpdateStore(hass, entry.entry_id)
     await restored.initialize()
+    if damage != "destination":
+        from copy import deepcopy
+
+        before = deepcopy(restored.data)
+        with pytest.raises(HomeAssistantError, match="another centre"):
+            await restored.next_batch(entry.data["centre_id"])
+        assert restored.data == before
+        assert await restored.store.async_load() == metadata
+        reopened = UpdateStore(hass, entry.entry_id)
+        await reopened.initialize()
+        with pytest.raises(HomeAssistantError, match="another centre"):
+            await reopened.next_batch(entry.data["centre_id"])
+        return
     assert "snapshot" not in restored.data
     assert restored.data["manifest"] == manifest()
     assert await restored.next_batch(entry.data["centre_id"]) == frozen
