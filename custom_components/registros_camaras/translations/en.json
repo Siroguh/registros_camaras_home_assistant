@@ -29,13 +29,13 @@
     "get_lots": {"name": "Get lots", "description": "Read an inventory page. Use nextBefore as before until it is null.", "fields": {
       "config_entry_id": {"name": "Connection"}, "before": {"name": "Before cursor"}, "search": {"name": "Search"}, "limit": {"name": "Page size"}
     }},
-    "get_lot": {"name": "Get lot", "fields": {
+    "get_lot": {"name": "Get lot", "description": "Read the selected lot's current details.", "fields": {
       "config_entry_id": {"name": "Connection"}, "lot_id": {"name": "Lot ID"}
     }},
-    "get_movement_history": {"name": "Get movement history", "fields": {
+    "get_movement_history": {"name": "Get movement history", "description": "Read the selected lot's movement history and audit trail.", "fields": {
       "config_entry_id": {"name": "Connection"}, "lot_id": {"name": "Lot ID"}
     }},
-    "get_movement_options": {"name": "Get movement availability", "fields": {
+    "get_movement_options": {"name": "Get movement availability", "description": "Read available stock and origins for the effective date, optionally accounting for the movement being corrected.", "fields": {
       "config_entry_id": {"name": "Connection"}, "lot_id": {"name": "Lot ID"}, "occurred_on": {"name": "Effective date"}, "correcting": {"name": "Movement being corrected"}
     }},
     "confirm_proposal": {"name": "Confirm exact proposal", "description": "Use the displayed proposal ID and centre revision. Review new data after a conflict.", "fields": {
@@ -44,22 +44,22 @@
     "complete_task": {"name": "Record task result", "description": "Send a typed result. Completing remove_product does not move stock.", "fields": {
       "config_entry_id": {"name": "Connection"}, "command_id": {"name": "Command ID (UUID)"}, "expected_revision": {"name": "Observed centre revision"}, "task_id": {"name": "Task ID"}, "task_revision": {"name": "Observed task revision"}, "result": {"name": "Typed result"}
     }},
-    "create_lot": {"name": "Create lot", "fields": {
+    "create_lot": {"name": "Create lot", "description": "Create a lot with its code, initial quantity and start date using the observed centre revision.", "fields": {
       "config_entry_id": {"name": "Connection"}, "command_id": {"name": "Command ID (UUID)"}, "expected_revision": {"name": "Observed centre revision"}, "code": {"name": "Lot code"}, "quantity": {"name": "Quantity"}, "started_on": {"name": "Start date"}
     }},
     "create_movement": {"name": "Record movement", "description": "Destinations contain locationId, quantity and optional contributions. The API validates availability and origin.", "fields": {
       "config_entry_id": {"name": "Connection"}, "command_id": {"name": "Command ID (UUID)"}, "expected_revision": {"name": "Observed centre revision"}, "lot_id": {"name": "Lot ID"}, "occurred_on": {"name": "Effective date"}, "source_location_id": {"name": "Source location ID"}, "destinations": {"name": "Destinations"}, "mix_sources": {"name": "Mix origins"}, "notes": {"name": "Notes"}
     }},
-    "correct_movement": {"name": "Correct movement with audit trail", "fields": {
+    "correct_movement": {"name": "Correct movement with audit trail", "description": "Correct the identified movement with a reason while preserving its audit trail. The API validates availability and origin.", "fields": {
       "config_entry_id": {"name": "Connection"}, "command_id": {"name": "Command ID (UUID)"}, "expected_revision": {"name": "Observed centre revision"}, "lot_id": {"name": "Lot ID"}, "occurred_on": {"name": "Effective date"}, "source_location_id": {"name": "Source location ID"}, "destinations": {"name": "Destinations"}, "mix_sources": {"name": "Mix origins"}, "notes": {"name": "Notes"}, "movement_id": {"name": "Movement ID"}, "reason": {"name": "Reason"}
     }},
-    "schedule_manual": {"name": "Schedule manual setpoint", "fields": {
+    "schedule_manual": {"name": "Schedule manual setpoint", "description": "Schedule manual temperature and humidity limits for a location, with a reason and start and end times.", "fields": {
       "config_entry_id": {"name": "Connection"}, "command_id": {"name": "Command ID (UUID)"}, "expected_revision": {"name": "Observed centre revision"}, "location_id": {"name": "Location ID"}, "reason": {"name": "Reason"}, "limits": {"name": "Limits"}, "starts_at": {"name": "Starts at", "description": "Unix timestamp in milliseconds."}, "ends_at": {"name": "Ends at", "description": "Unix timestamp in milliseconds."}
     }},
-    "replace_manual": {"name": "Replace manual setpoint", "fields": {
+    "replace_manual": {"name": "Replace manual setpoint", "description": "Replace the identified manual setpoint with new limits and start and end times, recording the reason.", "fields": {
       "config_entry_id": {"name": "Connection"}, "command_id": {"name": "Command ID (UUID)"}, "expected_revision": {"name": "Observed centre revision"}, "location_id": {"name": "Location ID"}, "reason": {"name": "Reason"}, "limits": {"name": "Limits"}, "starts_at": {"name": "Starts at", "description": "Unix timestamp in milliseconds."}, "ends_at": {"name": "Ends at", "description": "Unix timestamp in milliseconds."}, "manual_id": {"name": "Manual setpoint ID"}
     }},
-    "finish_manual": {"name": "Finish manual setpoint", "fields": {
+    "finish_manual": {"name": "Finish manual setpoint", "description": "End the identified manual setpoint for a location and record the reason.", "fields": {
       "config_entry_id": {"name": "Connection"}, "command_id": {"name": "Command ID (UUID)"}, "expected_revision": {"name": "Observed centre revision"}, "location_id": {"name": "Location ID"}, "manual_id": {"name": "Manual setpoint ID"}, "reason": {"name": "Reason"}
     }}
   }

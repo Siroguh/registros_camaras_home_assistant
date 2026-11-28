@@ -16,4 +16,3 @@ for x in (85, 128, 171):
     draw.ellipse((x - 9, 68, x + 9, 86), fill="#a4dec8")
     draw.ellipse((x - 9, 120, x + 9, 138), fill="#a4dec8")
 image.save(target / "icon.png")
-image.save(target / "logo.png")

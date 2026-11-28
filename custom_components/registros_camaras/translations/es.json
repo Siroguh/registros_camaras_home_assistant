@@ -29,13 +29,13 @@
     "get_lots": {"name": "Consultar lotes", "description": "Consultar una página de inventario. Continuar con nextBefore como before hasta null.", "fields": {
       "config_entry_id": {"name": "Conexión"}, "before": {"name": "Cursor anterior"}, "search": {"name": "Búsqueda"}, "limit": {"name": "Tamaño de página"}
     }},
-    "get_lot": {"name": "Consultar ficha del lote", "fields": {
+    "get_lot": {"name": "Consultar ficha del lote", "description": "Consultar los datos actuales del lote seleccionado.", "fields": {
       "config_entry_id": {"name": "Conexión"}, "lot_id": {"name": "ID del lote"}
     }},
-    "get_movement_history": {"name": "Consultar historial de movimientos", "fields": {
+    "get_movement_history": {"name": "Consultar historial de movimientos", "description": "Consultar el historial de movimientos y la auditoría del lote seleccionado.", "fields": {
       "config_entry_id": {"name": "Conexión"}, "lot_id": {"name": "ID del lote"}
     }},
-    "get_movement_options": {"name": "Consultar disponibilidad para movimiento", "fields": {
+    "get_movement_options": {"name": "Consultar disponibilidad para movimiento", "description": "Consultar existencias y procedencias disponibles para el día efectivo, teniendo en cuenta opcionalmente el movimiento que se corrige.", "fields": {
       "config_entry_id": {"name": "Conexión"}, "lot_id": {"name": "ID del lote"}, "occurred_on": {"name": "Día efectivo"}, "correcting": {"name": "Movimiento que se corrige"}
     }},
     "confirm_proposal": {"name": "Confirmar propuesta exacta", "description": "Usar el ID de propuesta y la revisión mostrados. Revisar los datos nuevos tras un conflicto.", "fields": {
@@ -44,22 +44,22 @@
     "complete_task": {"name": "Registrar resultado de tarea", "description": "Enviar un resultado tipado. Completar remove_product no mueve existencias.", "fields": {
       "config_entry_id": {"name": "Conexión"}, "command_id": {"name": "ID de comando (UUID)"}, "expected_revision": {"name": "Revisión observada del centro"}, "task_id": {"name": "ID de tarea"}, "task_revision": {"name": "Revisión observada de tarea"}, "result": {"name": "Resultado tipado"}
     }},
-    "create_lot": {"name": "Crear lote", "fields": {
+    "create_lot": {"name": "Crear lote", "description": "Crear un lote con su código, cantidad inicial y día de entrada usando la revisión observada del centro.", "fields": {
       "config_entry_id": {"name": "Conexión"}, "command_id": {"name": "ID de comando (UUID)"}, "expected_revision": {"name": "Revisión observada del centro"}, "code": {"name": "Código del lote"}, "quantity": {"name": "Cantidad"}, "started_on": {"name": "Día de entrada"}
     }},
     "create_movement": {"name": "Registrar movimiento", "description": "Los destinos contienen locationId, quantity y contributions opcionales. La API valida disponibilidad y procedencia.", "fields": {
       "config_entry_id": {"name": "Conexión"}, "command_id": {"name": "ID de comando (UUID)"}, "expected_revision": {"name": "Revisión observada del centro"}, "lot_id": {"name": "ID del lote"}, "occurred_on": {"name": "Día efectivo"}, "source_location_id": {"name": "ID de ubicación de origen"}, "destinations": {"name": "Destinos"}, "mix_sources": {"name": "Mezclar procedencias"}, "notes": {"name": "Notas"}
     }},
-    "correct_movement": {"name": "Corregir movimiento con auditoría", "fields": {
+    "correct_movement": {"name": "Corregir movimiento con auditoría", "description": "Corregir el movimiento identificado con un motivo y conservar su auditoría. La API valida disponibilidad y procedencia.", "fields": {
       "config_entry_id": {"name": "Conexión"}, "command_id": {"name": "ID de comando (UUID)"}, "expected_revision": {"name": "Revisión observada del centro"}, "lot_id": {"name": "ID del lote"}, "occurred_on": {"name": "Día efectivo"}, "source_location_id": {"name": "ID de ubicación de origen"}, "destinations": {"name": "Destinos"}, "mix_sources": {"name": "Mezclar procedencias"}, "notes": {"name": "Notas"}, "movement_id": {"name": "ID de movimiento"}, "reason": {"name": "Motivo"}
     }},
-    "schedule_manual": {"name": "Establecer consigna manual", "fields": {
+    "schedule_manual": {"name": "Establecer consigna manual", "description": "Programar límites manuales de temperatura y humedad para una ubicación, con motivo e instantes de inicio y fin.", "fields": {
       "config_entry_id": {"name": "Conexión"}, "command_id": {"name": "ID de comando (UUID)"}, "expected_revision": {"name": "Revisión observada del centro"}, "location_id": {"name": "ID de ubicación"}, "reason": {"name": "Motivo"}, "limits": {"name": "Límites"}, "starts_at": {"name": "Inicio", "description": "Instante Unix en milisegundos."}, "ends_at": {"name": "Fin", "description": "Instante Unix en milisegundos."}
     }},
-    "replace_manual": {"name": "Sustituir consigna manual", "fields": {
+    "replace_manual": {"name": "Sustituir consigna manual", "description": "Sustituir la consigna manual identificada por nuevos límites e instantes de inicio y fin, registrando el motivo.", "fields": {
       "config_entry_id": {"name": "Conexión"}, "command_id": {"name": "ID de comando (UUID)"}, "expected_revision": {"name": "Revisión observada del centro"}, "location_id": {"name": "ID de ubicación"}, "reason": {"name": "Motivo"}, "limits": {"name": "Límites"}, "starts_at": {"name": "Inicio", "description": "Instante Unix en milisegundos."}, "ends_at": {"name": "Fin", "description": "Instante Unix en milisegundos."}, "manual_id": {"name": "ID de consigna manual"}
     }},
-    "finish_manual": {"name": "Finalizar consigna manual", "fields": {
+    "finish_manual": {"name": "Finalizar consigna manual", "description": "Finalizar la consigna manual identificada de una ubicación y registrar el motivo.", "fields": {
       "config_entry_id": {"name": "Conexión"}, "command_id": {"name": "ID de comando (UUID)"}, "expected_revision": {"name": "Revisión observada del centro"}, "location_id": {"name": "ID de ubicación"}, "manual_id": {"name": "ID de consigna manual"}, "reason": {"name": "Motivo"}
     }}
   }
