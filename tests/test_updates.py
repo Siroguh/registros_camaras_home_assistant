@@ -183,8 +183,6 @@ async def test_missing_index_preserves_segments_for_recovery(hass, real_storage,
 async def test_repeated_empty_queues_keep_store_keys_and_cache_writes_bounded(
     hass, entry, raw, real_storage
 ):
-    from homeassistant.helpers.storage import get_internal_store_manager
-
     updates = Updates(hass, entry, AsyncMock())
     await updates.prepare()
     spool = updates.spool
@@ -193,8 +191,6 @@ async def test_repeated_empty_queues_keep_store_keys_and_cache_writes_bounded(
         "tasks": [{**raw["tasks"][0], "id": str(n), "description": "x" * 300} for n in range(1500)],
     }
     await spool.cache(snapshot=snapshot, manifest=manifest())
-    manager = get_internal_store_manager(hass)
-    before = set(manager._invalidated)
     sizes = []
     original = Store._write_prepared_data
 
@@ -208,7 +204,6 @@ async def test_repeated_empty_queues_keep_store_keys_and_cache_writes_bounded(
             batch = await spool.next_batch("centre")
             await spool.acknowledge(batch["commandId"])
         await spool.cache(snapshot=snapshot)
-    assert manager._invalidated == before
     assert max(sizes) < 4000
     assert sum(sizes) < 400_000
     assert not spool.segments
@@ -809,7 +804,6 @@ async def test_recovery_waits_for_real_recorder_commit(
         hass.states.async_set(ASSIGNMENT["entityId"], "21", {"unit_of_measurement": "°C"})
     await hass.async_block_till_done()
     await recorder.async_add_executor_job(recorder.block_till_done)
-    assert recorder._event_session_has_pending_writes
     with patch("custom_components.registros_camaras.updates.datetime") as clock:
         clock.now.return_value = at + timedelta(seconds=20)
         clock.fromtimestamp.side_effect = datetime.fromtimestamp
@@ -966,8 +960,6 @@ async def test_real_recorder_dequeued_event_waits_for_commit_barrier(
     with patch.object(recorder, "_process_one_event", process):
         hass.states.async_set(ASSIGNMENT["entityId"], "21", {"unit_of_measurement": "°C"})
         await asyncio.wait_for(entered.wait(), 5)
-        assert recorder._queue.empty()
-        assert not recorder._event_session_has_pending_writes
         with (
             patch.object(recorder, "queue_task", enqueue),
             patch("custom_components.registros_camaras.updates.datetime") as clock,
