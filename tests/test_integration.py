@@ -356,20 +356,20 @@ async def test_snapshot_cache_bounded_writes_flush_latest_and_restore_offline(
 ):
     await setup(hass, entry)
     updates = entry.runtime_data.updates
-    with patch.object(updates.spool, "cache", wraps=updates.spool.cache) as cache:
+    with patch.object(updates.source, "cache", wraps=updates.source.cache) as cache:
         for revision in range(8, 21):
             raw["revision"] = revision
             client.return_value = decode_snapshot(deepcopy(raw), DEFAULT_CENTRE)
             await entry.runtime_data.async_refresh()
             await hass.async_block_till_done()
         assert entry.runtime_data.data.revision == 20
-        assert updates.spool.data["snapshot"]["revision"] == 7
+        assert updates.source.data["snapshot"]["revision"] == 7
         assert cache.await_count == 0
         # Wake the bounded cache writer at its next eligible interval.
         updates.snapshot_next_write = 0
         updates.write_ready.set()
         await hass.async_block_till_done()
-        assert updates.spool.data["snapshot"]["revision"] == 20
+        assert updates.source.data["snapshot"]["revision"] == 20
         assert cache.await_count == 1
         raw["revision"] = 21
         client.return_value = decode_snapshot(deepcopy(raw), DEFAULT_CENTRE)
@@ -404,7 +404,7 @@ async def test_failed_snapshot_cache_does_not_hide_accepted_command(
     }
     with (
         patch.object(entry.runtime_data.client, "command", new=AsyncMock(return_value=receipt)),
-        patch.object(updates.spool, "cache", side_effect=HomeAssistantError("cache write failed")),
+        patch.object(updates.source, "cache", side_effect=HomeAssistantError("cache write failed")),
     ):
         result = await hass.services.async_call(
             DOMAIN, "confirm_proposal", command, blocking=True, return_response=True
@@ -412,10 +412,10 @@ async def test_failed_snapshot_cache_does_not_hide_accepted_command(
         await hass.async_block_till_done()
         assert result == receipt
         assert updates.snapshot_pending["revision"] == 8
-        assert updates.spool.data["snapshot"]["revision"] == 7
+        assert updates.source.data["snapshot"]["revision"] == 7
         assert updates.cache_error == "Dashboard cache pending (HomeAssistantError)"
     assert await hass.config_entries.async_unload(entry.entry_id)
-    assert updates.spool.data["snapshot"]["revision"] == 8
+    assert updates.source.data["snapshot"]["revision"] == 8
 
 
 async def test_native_root_device_id_preserves_entity_identity_on_reload(

@@ -150,12 +150,10 @@ async def test_reconfigure_moves_identity_and_rejects_duplicate_destination(hass
         assert entry.data["url"] == changed["url"]
 
 
-async def test_pending_batch_cannot_follow_reconfigured_destination(
+async def test_source_archive_cannot_follow_reconfigured_destination(
     hass, entry, client, stream_manifest
 ):
-    from unittest.mock import AsyncMock
-
-    from custom_components.registros_camaras.update_store import UpdateStore
+    from custom_components.registros_camaras.report_feed import ReportFeed
 
     hass.config.external_url = "https://home.example"
     stream_manifest.return_value["assignments"] = [
@@ -171,13 +169,13 @@ async def test_pending_batch_cannot_follow_reconfigured_destination(
             "historyFrom": 0,
         }
     ]
-    with patch(
-        "custom_components.registros_camaras.api.RegistrosClient.push_updates", new=AsyncMock()
-    ) as push:
+    with patch("custom_components.registros_camaras.updates.Updates.recover", return_value=False):
         assert await hass.config_entries.async_setup(entry.entry_id)
         hass.states.async_set("sensor.input", "20", {"unit_of_measurement": "°C"})
         await hass.async_block_till_done()
-        original = await entry.runtime_data.updates.spool.next_batch(DEFAULT_CENTRE)
+        await entry.runtime_data.updates.stop()
+        original = await entry.runtime_data.updates.feed.reserve("test", None, 1000)
+        assert original["count"] == 1
         result = await hass.config_entries.flow.async_init(
             DOMAIN,
             context={"source": "reconfigure", "entry_id": entry.entry_id},
@@ -186,10 +184,9 @@ async def test_pending_batch_cannot_follow_reconfigured_destination(
         assert result["reason"] == "reconfigure_successful"
         await hass.async_block_till_done()
         assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
-        push.assert_not_called()
-        retained = UpdateStore(hass, entry.entry_id)
+        retained = ReportFeed(hass, entry.entry_id)
         await retained.initialize()
-        assert await retained.next_batch(DEFAULT_CENTRE) == original
+        assert await retained.reserve("test", None, 1000) == original
         result = await hass.config_entries.flow.async_init(
             DOMAIN,
             context={"source": "reconfigure", "entry_id": entry.entry_id},
@@ -198,15 +195,15 @@ async def test_pending_batch_cannot_follow_reconfigured_destination(
         assert result["reason"] == "reconfigure_successful"
         await hass.async_block_till_done()
         assert entry.state is config_entries.ConfigEntryState.LOADED
-        assert await entry.runtime_data.updates.spool.next_batch(DEFAULT_CENTRE) == original
+        assert await entry.runtime_data.updates.feed.reserve("test", None, 1000) == original
         assert await hass.config_entries.async_unload(entry.entry_id)
 
 
-async def test_empty_queue_reconfigure_reloads_and_resets_destination_cache(hass, entry, client):
+async def test_empty_source_reconfigure_reloads_and_resets_destination_cache(hass, entry, client):
     assert await hass.config_entries.async_setup(entry.entry_id)
-    spool = entry.runtime_data.updates.spool
-    await spool.ensure_cursor("old-assignment", 123)
-    old_destination = spool.data["destination"]
+    source = entry.runtime_data.updates.source
+    await source.advance("assignment", 123)
+    old_destination = source.data["destination"]
     client.return_value = Snapshot({**client.return_value.raw, "revision": 99})
     result = await hass.config_entries.flow.async_init(
         DOMAIN,
@@ -216,8 +213,8 @@ async def test_empty_queue_reconfigure_reloads_and_resets_destination_cache(hass
     assert result["reason"] == "reconfigure_successful"
     await hass.async_block_till_done()
     assert entry.state is config_entries.ConfigEntryState.LOADED
-    spool = entry.runtime_data.updates.spool
-    assert spool.data["destination"] != old_destination
-    assert spool.data["cursors"] == {}
-    assert spool.data["snapshot"]["revision"] == 99
+    source = entry.runtime_data.updates.source
+    assert source.data["destination"] != old_destination
+    assert source.data["cursors"] == {}
+    assert source.data["snapshot"]["revision"] == 99
     assert await hass.config_entries.async_unload(entry.entry_id)

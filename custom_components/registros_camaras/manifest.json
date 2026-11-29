@@ -4,7 +4,7 @@
   "after_dependencies": ["recorder"],
   "codeowners": ["@Siroguh"],
   "config_flow": true,
-  "dependencies": [],
+  "dependencies": ["http"],
   "documentation": "https://github.com/Siroguh/registros_camaras_home_assistant",
   "integration_type": "service",
   "iot_class": "cloud_polling",

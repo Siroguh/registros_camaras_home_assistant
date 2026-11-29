@@ -1,4 +1,4 @@
-"""All selected HA reports -> durable outbox -> versioned Alchemy ingestion API."""
+"""Capture every selected HA report into the HA-owned monitor source."""
 
 import asyncio
 from collections import deque
@@ -9,7 +9,6 @@ import hashlib
 import json
 import logging
 import math
-import random
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -21,46 +20,46 @@ from homeassistant.helpers.event import (
     async_track_state_report_event,
 )
 
-from .api import CannotConnect, IncompatibleApi, RegistrosClient, UpdatesRejected, normalize_url
+from .api import CannotConnect, IncompatibleApi, RegistrosClient, normalize_url
 from .const import CONF_CENTRE_ID, DOMAIN
-from .history import HistoryWindowFull, read_page
-from .update_store import (
-    MAX_REPORTS,
-    MEMORY_REPORTS,
-    IncompleteHistoryFull,
-    ReportCapacityFull,
-    UpdateStore,
-)
+from .history import HistoryUnavailable, read_insertions, read_page
+from .report_feed import PAGE_SIZE, ReportFeed
+from .source_state import SourceState
 
 if TYPE_CHECKING:
     from .coordinator import RegistrosConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 SNAPSHOT_INTERVAL_SECONDS = 60
+MEMORY_REPORTS = 10000
 
 
-def reading(assignment: dict, state, at: datetime, mode: str) -> dict:
+def reading(assignment: dict, state, at: datetime) -> dict:
     """Copy immediately: HA mutates State.last_reported on equal-value reports."""
     try:
         value = float(state.state)
     except ValueError, TypeError:
         value = math.nan
+    metric = assignment["metric"]
+    unit = state.attributes.get("unit_of_measurement", "")
+    units = {"", "°C", "C", "celsius"} if metric == "temperature" else {"", "%"}
+    valid = (
+        math.isfinite(value)
+        and isinstance(unit, str)
+        and unit in units
+        and (metric != "humidity" or 0 <= value <= 100)
+    )
     return {
         "assignmentId": assignment["id"],
         "sourceEventId": at.astimezone(UTC).isoformat()
         + ":change:"
         + hashlib.sha256(state.state.encode()).hexdigest(),
         "observedAt": int(at.timestamp() * 1000),
-        "value": value if math.isfinite(value) else None,
-        "unit": str(state.attributes.get("unit_of_measurement", ""))[:20],
+        "metric": metric,
+        "value": value if valid else None,
         "status": (
-            "valid"
-            if math.isfinite(value)
-            else "unavailable"
-            if state.state == "unavailable"
-            else "invalid"
+            "valid" if valid else "unavailable" if state.state == "unavailable" else "invalid"
         ),
-        "mode": mode,
     }
 
 
@@ -71,14 +70,16 @@ class Updates:
         self.hass = hass
         self.entry = entry
         self.client = client
-        self.spool = UpdateStore(hass, entry.entry_id)
-        self.pending: deque[tuple[str, dict]] = deque()
+        self.feed = ReportFeed(hass, entry.entry_id)
+        destination = hashlib.sha256(
+            json.dumps([normalize_url(entry.data[CONF_URL]), entry.data[CONF_CENTRE_ID]]).encode()
+        ).hexdigest()
+        self.source = SourceState(self.feed, destination, entry.data[CONF_CENTRE_ID])
+        self.pending: deque[dict] = deque()
         self.assignments: list[dict] = []
         self.unsubscribers: list[Callable[[], None]] = []
         self.tasks: list[asyncio.Task] = []
         self.write_ready = asyncio.Event()
-        self.capacity_ready = asyncio.Event()
-        self.send_ready = asyncio.Event()
         self.stop_ready = asyncio.Event()
         self.stopping = False
         self.paused = False
@@ -97,33 +98,25 @@ class Updates:
     async def prepare(self) -> None:
         if self.prepared:
             return
-        await self.spool.initialize()
-        destination = hashlib.sha256(
-            json.dumps(
-                [normalize_url(self.entry.data[CONF_URL]), self.entry.data[CONF_CENTRE_ID]]
-            ).encode()
-        ).hexdigest()
-        await self.spool.bind(destination)
+        await self.feed.initialize()
+        await self.source.initialize()
         self.prepared = True
-        self.paused = await self.spool.deliverable_size() >= MAX_REPORTS
-        if "manifest" in self.spool.data:
+        if "manifest" in self.source.data:
             # Install listeners before either HTTP request can wait on an offline server.
-            await self.apply_manifest(self.spool.data["manifest"])
+            await self.apply_manifest(self.source.data["manifest"])
 
     async def start(self) -> None:
         await self.prepare()
-        self.paused = await self.spool.deliverable_size() >= MAX_REPORTS
         try:
             await self.refresh()
         except CannotConnect:
-            if "manifest" not in self.spool.data:
+            if "manifest" not in self.source.data:
                 raise
-            await self.apply_manifest(self.spool.data["manifest"])
+            await self.apply_manifest(self.source.data["manifest"])
             self.recovery_error = "Offline: capturing with last verified sensor mappings"
         for name, coroutine in (
             ("writer", self.write_loop()),
-            ("sender", self.send_loop()),
-            ("reconciliation", self.reconcile_loop()),
+            ("recovery", self.recover_loop()),
         ):
             self.tasks.append(
                 self.entry.async_create_background_task(
@@ -137,7 +130,6 @@ class Updates:
         self.entry.async_on_unload(
             self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self.on_stop)
         )
-        self.send_ready.set()
 
     def unsubscribe(self) -> None:
         for unsubscribe in self.unsubscribers:
@@ -151,9 +143,7 @@ class Updates:
             self.snapshot_timer = None
         self.unsubscribe()
         self.stop_ready.set()
-        self.capacity_ready.set()
         self.write_ready.set()
-        self.send_ready.set()
         if self.stop_task is None or (
             self.stop_task.done()
             and (self.stop_task.cancelled() or self.stop_task.exception() is not None)
@@ -168,14 +158,13 @@ class Updates:
         await self.stop()
 
     async def finish_stop(self) -> None:
-        # Network work cannot hold up RAM persistence. A cancelled sender retains its batch.
+        # Mapping refresh and Recorder work cannot hold up captured reports.
         for task in self.tasks[1:]:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*self.tasks[:1], return_exceptions=True)
-        if self.pending:
-            await self.spool.append(list(self.pending), shutdown=True)
-            self.pending.clear()
+        while self.pending:
+            await self.flush_reports()
         await self.flush_snapshot()
         await asyncio.gather(*self.tasks[1:], return_exceptions=True)
 
@@ -188,7 +177,7 @@ class Updates:
     async def flush_snapshot(self) -> None:
         snapshot = self.snapshot_pending
         if snapshot is not None:
-            await self.spool.cache(snapshot=snapshot)
+            await self.source.cache(snapshot=snapshot)
             if self.snapshot_pending is snapshot:
                 self.snapshot_pending = None
             self.snapshot_next_write = self.hass.loop.time() + SNAPSHOT_INTERVAL_SECONDS
@@ -205,17 +194,10 @@ class Updates:
         except TimeoutError:
             pass
 
-    async def wait_for_capacity(self) -> None:
-        """A durable ACK or shutdown interrupts capacity retry, not storage backoff."""
-        try:
-            await asyncio.wait_for(self.capacity_ready.wait(), 30)
-        except TimeoutError:
-            pass
-
     async def refresh(self) -> None:
         manifest = await self.client.sensor_stream()
         await self.apply_manifest(manifest)
-        await self.spool.cache(manifest=manifest)
+        await self.source.cache(manifest=manifest)
 
     async def apply_manifest(self, manifest: dict) -> None:
         sources = {
@@ -236,10 +218,12 @@ class Updates:
         ):
             raise IncompatibleApi("Registros output entities cannot be sensor inputs")
         for assignment in assignments:
-            await self.spool.ensure_cursor(
-                assignment["id"],
-                assignment["historyFrom"],
-            )
+            previous = next((a for a in self.assignments if a["id"] == assignment["id"]), None)
+            if previous is not None and any(
+                previous[key] != assignment[key]
+                for key in ("metric", "source", "entityId", "startsAt", "historyFrom")
+            ):
+                raise IncompatibleApi("Sensor assignment identity changed")
         self.assignments = assignments
         self.subscribe()
 
@@ -263,7 +247,7 @@ class Updates:
         for assignment in self.assignments:
             if assignment["entityId"] != state.entity_id or assignment["endsAt"] is not None:
                 continue
-            row = reading(assignment, state, at, "live")
+            row = reading(assignment, state, at)
             if "last_reported" in event.data:
                 # Equal reports are not Recorder rows; even coincident timestamps are distinct.
                 row["sourceEventId"] += f":report:{uuid4()}"
@@ -286,7 +270,7 @@ class Updates:
                 self.unsubscribe()
                 _LOGGER.error(self.error)
                 break
-            self.pending.append((assignment["source"], row))
+            self.pending.append(row)
         self.write_ready.set()
 
     async def write_loop(self) -> None:
@@ -294,8 +278,7 @@ class Updates:
             await self.write_ready.wait()
             self.write_ready.clear()
             while not self.stopping:
-                # Service the cache between report attempts, even if capacity stays full.
-                # A due snapshot staged during the 30s retry wait gets a turn on retry.
+                # Cache failures must not prevent report persistence.
                 if self.snapshot_pending is not None:
                     delay = self.snapshot_next_write - self.hass.loop.time()
                     if delay > 0:
@@ -309,73 +292,27 @@ class Updates:
                             self.schedule_snapshot(30)
                 if not self.pending or self.stopping:
                     break
-                # Clear before checking capacity so a concurrent ACK cannot be lost.
-                self.capacity_ready.clear()
-                rows = list(self.pending)[:1000]
                 try:
-                    while True:
-                        try:
-                            await self.spool.append(rows)
-                            break
-                        except ReportCapacityFull:
-                            # Blocked rows may leave less space than this chunk forever.
-                            # Only a successfully committed prefix can leave RAM.
-                            if len(rows) == 1:
-                                raise
-                            rows = rows[: len(rows) // 2]
-                except ReportCapacityFull:
-                    self.error = "Local persistence pending (ReportCapacityFull)"
-                    await self.wait_for_capacity()
-                    continue
+                    await self.flush_reports()
                 except Exception as err:
                     # Never remove a report when persistence fails.
                     self.error = f"Local persistence failed ({type(err).__name__})"
                     _LOGGER.error(self.error)
                     await self.wait(30)
                     continue
-                for _ in rows:
-                    self.pending.popleft()
-                self.send_ready.set()
-                if self.paused and await self.spool.deliverable_size() < MAX_REPORTS:
+                if self.paused and len(self.pending) < MEMORY_REPORTS:
                     self.paused = False
                     self.subscribe()
 
-    async def send_loop(self) -> None:
-        retry = 1.0
-        while not self.stopping:
-            await self.send_ready.wait()
-            self.send_ready.clear()
-            await self.wait(2)
-            while not self.stopping:
-                try:
-                    batch = await self.spool.next_batch(self.client.centre_id)
-                    if await self.spool.deliverable_size() >= MAX_REPORTS:
-                        self.paused = True
-                        self.unsubscribe()
-                        self.recovery_error = (
-                            "HA storage queue full: capture paused; reports may be missing"
-                        )
-                    elif self.paused and not self.pending:
-                        self.paused = False
-                        self.subscribe()
-                    if batch is None:
-                        break
-                    try:
-                        await self.client.push_updates(batch)
-                    except UpdatesRejected as err:
-                        await self.spool.block(err.command_id, err.reason)
-                    else:
-                        await self.spool.acknowledge(batch["commandId"])
-                        self.capacity_ready.set()
-                    retry = 1.0
-                    self.error = None
-                except Exception as err:
-                    self.error = f"Update delivery pending ({type(err).__name__})"
-                    await self.wait(retry + random.uniform(0, retry / 4))
-                    retry = min(300, retry * 2)
+    async def flush_reports(self) -> None:
+        rows = list(self.pending)[:PAGE_SIZE]
+        await self.feed.append(rows)
+        for _ in rows:
+            self.pending.popleft()
+        self.error = None
 
     async def recover(self) -> bool:
-        """Recorder supplements the outbox; it cannot reconstruct identical reports."""
+        """Recorder supplements capture; it cannot reconstruct unrecorded equal reports."""
         if "recorder" not in self.hass.config.components:
             self.recovery_error = (
                 "Recorder unavailable; only persisted live reports can be recovered"
@@ -394,8 +331,6 @@ class Updates:
             await committed
         more = False
         self.recovery_error = None
-        if await self.spool.deliverable_size() >= MAX_REPORTS:
-            return False
         assignments = (
             self.assignments[self.recovery_offset :] + self.assignments[: self.recovery_offset]
         )
@@ -403,8 +338,16 @@ class Updates:
         for assignment in assignments:
             if self.stopping:
                 return False
+            insertions = await recorder.async_add_executor_job(
+                read_insertions,
+                self.hass,
+                assignment["entityId"],
+                self.source.data["insertions"].get(assignment["id"]),
+            )
+            await self.source.discover(assignment, insertions)
+            more = more or insertions.more
             target = min(until, assignment["endsAt"]) if assignment["endsAt"] is not None else until
-            start = await self.spool.cursor(assignment["id"], assignment["historyFrom"])
+            start = self.source.data["cursors"].get(assignment["id"], assignment["historyFrom"])
             # The indexed native reader caps actual rows, not elapsed time. An empty
             # interval (including epoch -> retained history) costs one bounded query.
             end = target
@@ -412,51 +355,32 @@ class Updates:
                 continue
             try:
                 page = await recorder.async_add_executor_job(
-                    read_page, self.hass, assignment["entityId"], start, end
+                    read_page,
+                    self.hass,
+                    assignment["entityId"],
+                    start,
+                    end,
+                    self.source.data["positions"].get(assignment["id"]),
                 )
-            except HistoryWindowFull:
-                self.recovery_error = (
-                    "Coincident Recorder group exceeds page capacity; window pending"
-                )
+            except HistoryUnavailable:
+                self.recovery_error = "Recorder continuation unavailable; recovery pending"
                 continue
             end = page.end
             rows = []
-            counts: dict[str, int] = {}
-            for state in page.states:
-                if not start <= int(state.last_updated.timestamp() * 1000) < end:
+            for state, occurrence in zip(page.states, page.occurrences, strict=True):
+                if not start <= int(state.last_updated.timestamp() * 1000) < target:
                     continue
-                row = reading(assignment, state, state.last_updated, "history")
-                key = row["sourceEventId"]
-                occurrence = counts.get(key, 0)
-                counts[key] = occurrence + 1
+                row = reading(assignment, state, state.last_updated)
                 if occurrence:
                     row["sourceEventId"] += f":occurrence:{occurrence}"
-                rows.append((assignment["source"], row))
-            try:
-                while True:
-                    try:
-                        await self.spool.append(rows, (assignment["id"], end))
-                        break
-                    except ReportCapacityFull:
-                        # Trim at a whole millisecond, never re-number occurrences
-                        # within a timestamp or advance past an unpersisted row.
-                        boundary = rows[len(rows) // 2][1]["observedAt"] if rows else start
-                        if boundary <= start:
-                            raise
-                        end = boundary
-                        rows = [item for item in rows if item[1]["observedAt"] < end]
-            except IncompleteHistoryFull:
-                self.recovery_error = "Incomplete sensor history capacity reached; window pending"
-                continue
-            except ReportCapacityFull:
-                self.recovery_error = "Sensor history capacity reached; window pending"
-                continue
-            more = more or end < target
-            if rows:
-                self.send_ready.set()
+                rows.append(row)
+            await self.feed.append(rows)
+            # If this metadata write fails, replay deduplicates already retained reports.
+            await self.source.advance(assignment["id"], end, page.next)
+            more = more or page.next is not None or end < target
         return more
 
-    async def reconcile_loop(self) -> None:
+    async def recover_loop(self) -> None:
         next_refresh = self.hass.loop.time() + 300
         while not self.stopping:
             more = False
@@ -474,14 +398,11 @@ class Updates:
 
     def diagnostics(self) -> dict:
         return {
-            "queued": len(self.spool.data["rows"]),
-            "queue_capacity": MAX_REPORTS,
             "awaiting_local_persistence": len(self.pending),
             "capture_paused": self.paused,
-            "delivery_error": self.error,
+            "persistence_error": self.error,
             "recovery_error": self.recovery_error,
             "capture_overflows": self.unrecoverable_reports,
             "dashboard_cache_pending": self.snapshot_pending is not None,
             "dashboard_cache_error": self.cache_error,
-            **self.spool.blocked_diagnostics(),
         }
