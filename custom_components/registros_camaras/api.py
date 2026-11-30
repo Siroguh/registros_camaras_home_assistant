@@ -36,15 +36,6 @@ class Rejected(ApiError):
     """The server rejected the operation."""
 
 
-class UpdatesRejected(ApiError):
-    """An authenticated Domain response proves this batch was never accepted."""
-
-    def __init__(self, command_id: str, reason: str) -> None:
-        super().__init__("Sensor updates definitively rejected")
-        self.command_id = command_id
-        self.reason = reason
-
-
 def normalize_url(value: str) -> str:
     """Accept a server root, never embedded credentials, queries or fragments."""
     parts = urlsplit(value.strip())
@@ -107,8 +98,7 @@ def decode_sensor_stream(value: Any) -> dict:
     """Validate the current manifest identically over HTTP and from a saved cache."""
     try:
         _require(type(value["apiVersion"]) is int and value["apiVersion"] == 1)
-        for key, expected in (("maxBatchSize", 100), ("maxBatchDelayMillis", 2000)):
-            _require(type(value[key]) is int and value[key] == expected)
+        _require(value.keys() == {"apiVersion", "revision", "assignments"})
         _require(type(value["revision"]) is int and value["revision"] >= 0)
         _require(isinstance(value["assignments"], list))
         ids = set()
@@ -135,6 +125,7 @@ def decode_snapshot(value: Any, centre_id: str) -> Snapshot:
         _require(type(value["apiVersion"]) is int and value["apiVersion"] == 1)
         _require(value["centreId"] == centre_id)
         _require(value["status"] in {"ready", "pending"})
+        _validate_monitor(value["monitor"], centre_id)
         for key in ("revision", "planRevision"):
             _require(type(value[key]) is int and value[key] >= 0)
         _require(isinstance(value["sampledAt"], str))
@@ -203,6 +194,23 @@ def decode_snapshot(value: Any, centre_id: str) -> Snapshot:
         return Snapshot(value)
     except (KeyError, TypeError, ValueError, OverflowError, OSError) as err:
         raise IncompatibleApi("Invalid integration snapshot") from err
+
+
+def _validate_monitor(value: Any, centre_id: str) -> None:
+    _require(value["sourceId"] == centre_id)
+    _require(value["stage"] in {"idle", "reserve", "evaluate", "ack"})
+    _require(value["error"] in {None, "source", "evaluation", "ack", "cursor"})
+    for key in ("revision", "pendingReports"):
+        _require(type(value[key]) is int and value[key] >= 0)
+    _require(type(value["intervalSeconds"]) is int and value["intervalSeconds"] > 0)
+    _require(
+        value["evaluatedOffset"] is None
+        or type(value["evaluatedOffset"]) is int
+        and value["evaluatedOffset"] >= 0
+    )
+    _timestamp(value["requestedAt"])
+    if value["nextAt"] is not None:
+        _timestamp(value["nextAt"])
 
 
 def _validate_limits(limits: Any) -> None:
@@ -279,34 +287,6 @@ class RegistrosClient:
                 ) as response:
                     if response.status in {401, 403}:
                         raise AuthenticationError("API key rejected")
-                    if (
-                        response.status == 422
-                        and method == "POST"
-                        and path == "environment/updates"
-                    ):
-                        # Generic HTTP failures cannot prove an unknown command was rejected.
-                        # Only this versioned, command-bound Domain contract permits quarantine.
-                        payload = bytearray()
-                        async for chunk in response.content.iter_chunked(4096):
-                            payload.extend(chunk)
-                            if len(payload) > 4096:
-                                raise IncompatibleApi("Rejection response too large")
-                        try:
-                            rejection = json.loads(payload)
-                        except (ValueError, UnicodeError) as err:
-                            raise IncompatibleApi("Invalid rejection response") from err
-                        if (
-                            isinstance(rejection, dict)
-                            and rejection.get("_tag") == "SensorUpdatesRejected"
-                            and type(rejection.get("apiVersion")) is int
-                            and rejection["apiVersion"] == 1
-                            and body is not None
-                            and rejection.get("commandId") == body["commandId"]
-                            and rejection.get("reason") == "assignment_window"
-                            and rejection.get("accepted") is False
-                        ):
-                            raise UpdatesRejected(body["commandId"], "assignment_window")
-                        raise IncompatibleApi("Unverified sensor update rejection")
                     if response.status == 409:
                         try:
                             error = json.loads(await response.content.read(65536))
@@ -352,20 +332,6 @@ class RegistrosClient:
         return decode_sensor_stream(
             await self.request("GET", f"environment/streams/{self.centre_id}")
         )
-
-    async def push_updates(self, batch: dict) -> None:
-        receipt = await self.request("POST", "environment/updates", batch)
-        command_id = batch["commandId"]
-        stream = receipt.get("stream")
-        version = receipt.get("version")
-        if (
-            receipt.get("commandId") != command_id
-            or type(version) is not int
-            or stream != f"ReadingTransaction/{command_id}"
-            or not 4 <= version <= 103
-            or receipt.get("eventId") != f"{stream}:{version}"
-        ):
-            raise IncompatibleApi("Unexpected durable ingestion acknowledgement")
 
     async def command(self, action: str, data: dict) -> dict:
         """IDs and revisions come from the caller, so retries remain durable across HA restarts."""

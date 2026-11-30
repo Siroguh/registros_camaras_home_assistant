@@ -7,7 +7,7 @@
       "reconfigure": {"title": "Update connection", "description": "Keep the same centre. Leave the key empty to preserve it.", "data": {"url": "Application URL", "api_key": "API key (optional)"}}
     },
     "error": {"invalid_address": "Enter an HTTP(S) origin and a valid centre ID.", "invalid_auth": "The API key is invalid or revoked.", "cannot_connect": "Cannot reach the application.", "incompatible_api": "The server, centre or API version is incompatible."},
-    "abort": {"already_configured": "This server and centre are already configured."}
+    "abort": {"already_configured": "This centre ID is already configured. Each centre must have a unique monitor route.", "destination_bound": "This report feed is bound to its application URL. Remove this connection and create a new one to use a different application."}
   },
   "entity": {
     "sensor": {

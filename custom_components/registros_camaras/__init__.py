@@ -12,6 +12,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .api import ApiError, AuthenticationError, RegistrosClient, Snapshot
 from .const import CONF_CENTRE_ID, DOMAIN
 from .coordinator import RegistrosConfigEntry, RegistrosCoordinator
+from .monitor_api import MonitorView
 from .services import async_register_services
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -29,6 +30,7 @@ async def cleanup_failed_setup(coordinator: RegistrosCoordinator) -> None:
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     async_register_services(hass)
+    hass.http.register_view(MonitorView(hass))
     return True
 
 
@@ -45,7 +47,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RegistrosConfigEntry) ->
         try:
             await coordinator.async_config_entry_first_refresh()
         except ConfigEntryNotReady:
-            cached = coordinator.updates.spool.data
+            cached = coordinator.updates.source.data
             if "snapshot" not in cached or "manifest" not in cached:
                 raise
             # A real last-known projection remains unavailable until polling succeeds.

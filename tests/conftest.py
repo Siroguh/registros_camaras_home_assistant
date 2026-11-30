@@ -19,6 +19,17 @@ RAW = {
     "planRevision": 7,
     "sampledAt": "2026-11-27T12:00:00Z",
     "status": "ready",
+    "monitor": {
+        "sourceId": DEFAULT_CENTRE,
+        "intervalSeconds": 300,
+        "revision": 1,
+        "stage": "idle",
+        "evaluatedOffset": 1000,
+        "pendingReports": 0,
+        "requestedAt": 1795777200000,
+        "nextAt": 1795777500000,
+        "error": None,
+    },
     "lotCodes": {"00000000-0000-4000-8000-000000000101": "A"},
     "locations": [
         {
@@ -112,8 +123,6 @@ def stream_manifest():
                 "apiVersion": 1,
                 "revision": 0,
                 "assignments": [],
-                "maxBatchSize": 100,
-                "maxBatchDelayMillis": 2000,
             }
         ),
     ) as manifest:

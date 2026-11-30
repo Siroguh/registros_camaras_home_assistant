@@ -95,3 +95,7 @@ class CentreSensor(RegistrosEntity, SensorEntity):
         return (
             len(tasks) if self.key == "pending_tasks" else sum(t["status"] == "due" for t in tasks)
         )
+
+    @property
+    def extra_state_attributes(self):
+        return {**super().extra_state_attributes, "monitor": self.coordinator.data.raw["monitor"]}
