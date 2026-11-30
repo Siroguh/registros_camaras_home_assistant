@@ -314,7 +314,7 @@ async def test_recorder_progress_never_skips_failed_page_and_restart_deduplicate
         ),
         patch(
             "custom_components.registros_camaras.updates.read_page",
-            side_effect=lambda _h, _e, _s, end, _a: HistoryPage([state], end, occurrences=[0]),
+            side_effect=lambda _h, _e, _s, end, _a, _g: HistoryPage([state], end, occurrences=[0]),
         ),
     ):
         target, method = (
@@ -631,7 +631,13 @@ async def test_real_recorder_missing_coincident_prefix_cannot_renumber_delivered
 
 @pytest.mark.parametrize("remove_anchor", [False, True])
 async def test_real_recorder_lost_continuation_records_gap_and_recovers_later_reports(
-    recorder_db_url, hass, entry, async_setup_recorder_instance, tmp_path, remove_anchor
+    recorder_db_url,
+    hass,
+    entry,
+    async_setup_recorder_instance,
+    tmp_path,
+    remove_anchor,
+    real_storage,
 ):
     from sqlalchemy import delete, select, update
 
@@ -646,9 +652,9 @@ async def test_real_recorder_lost_continuation_records_gap_and_recovers_later_re
     updates = Updates(hass, entry, AsyncMock())
     await updates.prepare()
     updates.assignments = [ASSIGNMENT]
-    at = datetime.now(UTC).replace(microsecond=0)
+    at = datetime.now(UTC).replace(microsecond=100)
     start = int(at.timestamp() * 1000)
-    for seconds, value in [(0, 20), (0, 21), (0, 20), (0, 21), (1, 22)]:
+    for seconds, value in [(0, 20), (0, 21), (0, 20), (0, 21), (0.0007, 22), (1, 23)]:
         with patch("homeassistant.core.time.time", return_value=at.timestamp() + seconds):
             hass.states.async_set(ASSIGNMENT["entityId"], str(value), {"unit_of_measurement": "°C"})
             await hass.async_block_till_done()
@@ -689,13 +695,25 @@ async def test_real_recorder_lost_continuation_records_gap_and_recovers_later_re
     await recorder.async_add_executor_job(purge)
     with patch("custom_components.registros_camaras.updates.datetime") as clock:
         clock.now.return_value = at + timedelta(seconds=20)
+        saved_position = dict(updates.source.data["positions"][ASSIGNMENT["id"]])
+        save = updates.feed.save
+
+        async def failed_gap(suffix, value):
+            if suffix == ".gaps":
+                raise HomeAssistantError("injected")
+            await save(suffix, value)
+
+        with patch.object(updates.feed, "save", side_effect=failed_gap):
+            with pytest.raises(HomeAssistantError):
+                await updates.recover()
+        assert updates.source.data["positions"][ASSIGNMENT["id"]] == saved_position
         assert await updates.recover()
     assert updates.source.data["insertions"][ASSIGNMENT["id"]] == insertions.cursor
     assert updates.diagnostics()["recorder_gaps"] == {
-        ASSIGNMENT["id"]: [{"from": start, "until": start + 1}]
+        ASSIGNMENT["id"]: [{"fromMicros": start * 1000 + 100, "untilMicros": start * 1000 + 101}]
     }
     with patch("homeassistant.core.time.time", return_value=at.timestamp() + 2):
-        hass.states.async_set(ASSIGNMENT["entityId"], "23", {"unit_of_measurement": "°C"})
+        hass.states.async_set(ASSIGNMENT["entityId"], "24", {"unit_of_measurement": "°C"})
         await hass.async_block_till_done()
     restored = Updates(hass, entry, AsyncMock())
     await restored.prepare()
@@ -708,15 +726,16 @@ async def test_real_recorder_lost_continuation_records_gap_and_recovers_later_re
     assert [row["value"] for row in (await restored.feed.read(following["id"]))["reports"]] == [
         22,
         23,
+        24,
     ]
     # Even an insertion-driven rewind cannot renumber the damaged group.
     with patch("homeassistant.core.time.time", return_value=at.timestamp()):
-        hass.states.async_set(ASSIGNMENT["entityId"], "24", {"unit_of_measurement": "°C"})
+        hass.states.async_set(ASSIGNMENT["entityId"], "25", {"unit_of_measurement": "°C"})
         await hass.async_block_till_done()
     with patch("custom_components.registros_camaras.updates.datetime") as clock:
         clock.now.return_value = at + timedelta(seconds=40)
         await restored.recover()
-    assert (await restored.feed.index())["count"] == 4
+    assert (await restored.feed.index())["count"] == 5
     assert (await restored.feed.read(reserved["id"]))["reports"] == initial
     assert restored.diagnostics()["recorder_gaps"] == updates.diagnostics()["recorder_gaps"]
 

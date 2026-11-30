@@ -215,12 +215,14 @@ async def test_empty_delivery_rejects_destination_change_and_remains_usable(
     page = await feed.reserve("first", None, 1000)
     if acknowledged:
         await feed.acknowledge(page["id"], page["through"])
+    client.reset_mock()
     result = await hass.config_entries.flow.async_init(
         DOMAIN,
         context={"source": "reconfigure", "entry_id": entry.entry_id},
-        data={**DATA, "url": "https://new.example"},
+        data={"url": "https://new.example", "api_key": ""},
     )
     assert result["reason"] == "destination_bound"
+    client.assert_not_called()
     await hass.async_block_till_done()
     assert entry.state is config_entries.ConfigEntryState.LOADED
     source = entry.runtime_data.updates.source

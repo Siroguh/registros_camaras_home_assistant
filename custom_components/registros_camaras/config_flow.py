@@ -50,6 +50,13 @@ class RegistrosConfigFlow(ConfigFlow, domain=DOMAIN):
                 data[CONF_API_KEY] = data[CONF_API_KEY].strip()
                 if not data[CONF_API_KEY]:
                     raise AuthenticationError("Empty key")
+                if (
+                    entry
+                    and data[CONF_URL] != normalize_url(entry.data[CONF_URL])
+                    and await ReportFeed(self.hass, entry.entry_id).store(".capture").async_load()
+                    is not None
+                ):
+                    return self.async_abort(reason="destination_bound")
                 client = RegistrosClient(
                     async_get_clientsession(self.hass),
                     data[CONF_URL],
@@ -67,13 +74,6 @@ class RegistrosConfigFlow(ConfigFlow, domain=DOMAIN):
             except ApiError:
                 errors["base"] = "cannot_connect"
             else:
-                if (
-                    entry
-                    and data[CONF_URL] != normalize_url(entry.data[CONF_URL])
-                    and await ReportFeed(self.hass, entry.entry_id).store(".capture").async_load()
-                    is not None
-                ):
-                    return self.async_abort(reason="destination_bound")
                 identity = sha256(f"{data[CONF_URL]}|{data[CONF_CENTRE_ID]}".encode()).hexdigest()
                 for other in self._async_current_entries():
                     if other.entry_id != (entry.entry_id if entry else None) and (

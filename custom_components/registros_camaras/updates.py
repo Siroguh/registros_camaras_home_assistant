@@ -350,10 +350,7 @@ class Updates:
             start = self.source.data["cursors"].get(assignment["id"], assignment["historyFrom"])
             # The indexed native reader caps actual rows, not elapsed time. An empty
             # interval (including epoch -> retained history) costs one bounded query.
-            original_start = start
-            start, end = self.source.recovery_window(assignment["id"], start, target)
-            if start != original_start:
-                await self.source.advance(assignment["id"], start)
+            end = target
             if end <= start:
                 continue
             try:
@@ -364,15 +361,16 @@ class Updates:
                     start,
                     end,
                     self.source.data["positions"].get(assignment["id"]),
+                    self.source.gaps.get(assignment["id"], []),
                 )
             except HistoryUnavailable:
                 position = self.source.data["positions"].get(assignment["id"])
                 if position is None:
                     raise
-                # A continuation exists only inside the current millisecond bucket.
-                lost_at = start
-                await self.source.record_gap(assignment["id"], lost_at, lost_at + 1)
-                await self.source.advance(assignment["id"], lost_at + 1)
+                await self.source.record_gap(assignment["id"], position["at"])
+                # Keep the millisecond cursor: independently identifiable reports
+                # later within it must still be recovered after dropping the anchor.
+                await self.source.advance(assignment["id"], start)
                 self.recovery_error = "Recorder continuation lost; gap retained in diagnostics"
                 more = True
                 continue

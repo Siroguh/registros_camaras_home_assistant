@@ -2,6 +2,7 @@
 
 import asyncio
 from copy import deepcopy
+from datetime import UTC, datetime
 import math
 
 from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
@@ -85,10 +86,10 @@ class SourceState:
                 or not isinstance(spans, list)
                 or any(
                     not isinstance(span, dict)
-                    or span.keys() != {"from", "until"}
-                    or type(span["from"]) is not int
-                    or type(span["until"]) is not int
-                    or not 0 <= span["from"] < span["until"]
+                    or span.keys() != {"fromMicros", "untilMicros"}
+                    or type(span["fromMicros"]) is not int
+                    or type(span["untilMicros"]) is not int
+                    or not 0 <= span["fromMicros"] < span["untilMicros"]
                     for span in spans
                 )
                 for key, spans in gaps.items()
@@ -164,34 +165,29 @@ class SourceState:
             )
             self.data = {**self.data, "cursors": cursors, "positions": positions}
 
-    async def record_gap(self, assignment_id: str, start: int, until: int) -> None:
+    async def record_gap(self, assignment_id: str, at: float) -> None:
         """Persist uncertainty before moving past an unverifiable occurrence group."""
         async with self.lock:
             if self.feed.hass.state is CoreState.stopping:
                 return
+            stamp = datetime.fromtimestamp(at, UTC)
+            start = int(stamp.timestamp()) * 1_000_000 + stamp.microsecond
             spans = sorted(
-                [*self.gaps.get(assignment_id, []), {"from": start, "until": until}],
-                key=lambda span: span["from"],
+                [
+                    *self.gaps.get(assignment_id, []),
+                    {"fromMicros": start, "untilMicros": start + 1},
+                ],
+                key=lambda span: span["fromMicros"],
             )
             merged = []
             for span in spans:
-                if merged and span["from"] <= merged[-1]["until"]:
-                    merged[-1]["until"] = max(merged[-1]["until"], span["until"])
+                if merged and span["fromMicros"] <= merged[-1]["untilMicros"]:
+                    merged[-1]["untilMicros"] = max(merged[-1]["untilMicros"], span["untilMicros"])
                 else:
                     merged.append(dict(span))
             gaps = {**self.gaps, assignment_id: merged}
             await self.feed.save(".gaps", gaps)
             self.gaps = gaps
-
-    def recovery_window(self, assignment_id: str, start: int, end: int) -> tuple[int, int]:
-        # A rewind must not renumber previously delivered coincident identities.
-        for span in self.gaps.get(assignment_id, []):
-            if span["until"] <= start:
-                continue
-            if span["from"] > start:
-                return start, min(end, span["from"])
-            start = span["until"]
-        return start, end
 
     async def discover(self, assignment: dict, page) -> None:
         """Persist the rewind together with discovery progress before reading reports."""

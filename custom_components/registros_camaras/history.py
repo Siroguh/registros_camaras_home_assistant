@@ -165,10 +165,15 @@ def prefix_size(session, metadata_id: int, at: float, state_id: int) -> int:
 
 
 def read_page(
-    hass: HomeAssistant, entity_id: str, start: int, end: int, after: dict | None = None
+    hass: HomeAssistant,
+    entity_id: str,
+    start: int,
+    end: int,
+    after: dict | None = None,
+    gaps: list[dict] | None = None,
 ) -> HistoryPage:
     """Read a bounded page, continuing coincident groups by native row identity."""
-    from sqlalchemy import func, select, tuple_
+    from sqlalchemy import and_, func, or_, select, tuple_
 
     from homeassistant.components.recorder import get_instance
     from homeassistant.components.recorder.db_schema import States
@@ -230,6 +235,22 @@ def read_page(
             stmt += lambda query: query.where(
                 tuple_(States.last_updated_ts, States.state_id) > tuple_(after_at, after_id)
             )
+        if gaps:
+            epoch = datetime(1970, 1, 1, tzinfo=UTC)
+            # Match the exact datetime microsecond used by sourceEventId. These
+            # exclusions also apply to rewinds after new, late Recorder insertions.
+            retained = and_(
+                *(
+                    or_(
+                        States.last_updated_ts
+                        < datetime_boundary(epoch + timedelta(microseconds=gap["fromMicros"])),
+                        States.last_updated_ts
+                        >= datetime_boundary(epoch + timedelta(microseconds=gap["untilMicros"])),
+                    )
+                    for gap in gaps
+                )
+            )
+            stmt += lambda query: query.where(retained)
         rows = execute_stmt_lambda_element(
             session, stmt, None, datetime.fromtimestamp(end / 1000, UTC), orm_rows=False
         )
