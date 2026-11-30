@@ -301,7 +301,7 @@ async def test_recorder_progress_never_skips_failed_page_and_restart_deduplicate
     await updates.prepare()
     updates.assignments = [ASSIGNMENT]
     at = datetime.now(UTC) - timedelta(seconds=20)
-    state = State(ASSIGNMENT["entityId"], "20", last_updated=at)
+    state = State(ASSIGNMENT["entityId"], "20", {"unit_of_measurement": "°C"}, last_updated=at)
     hass.config.components.add("recorder")
     recorder = AsyncMock()
     recorder.queue_task = lambda task: task.future.set_result(None)
@@ -332,10 +332,18 @@ async def test_recorder_progress_never_skips_failed_page_and_restart_deduplicate
     assert restored.source.data["cursors"][ASSIGNMENT["id"]] > int(at.timestamp() * 1000)
 
 
-@pytest.mark.parametrize("history_first", [False, True])
+@pytest.mark.parametrize("history_first", [False, True, "delayed_live"])
 @pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize("unit", ["°C", "°F"])
 async def test_real_recorder_retains_capture_identity_with_missing_attributes(
-    recorder_db_url, hass, entry, async_setup_recorder_instance, tmp_path, history_first, large
+    recorder_db_url,
+    hass,
+    entry,
+    async_setup_recorder_instance,
+    tmp_path,
+    history_first,
+    large,
+    unit,
 ):
     recorder = await async_setup_recorder_instance(
         hass, {"db_url": f"sqlite:///{tmp_path / 'recorder.db'}", "commit_interval": 60}
@@ -352,19 +360,25 @@ async def test_real_recorder_retains_capture_identity_with_missing_attributes(
                     ASSIGNMENT["entityId"],
                     str(value),
                     {
-                        "unit_of_measurement": "°C",
+                        "unit_of_measurement": unit,
                         "attribution": "excluded",
                         "large": "x" * (17000 if large else 1),
                     },
                 )
                 await hass.async_block_till_done()
         expected = list(updates.pending)
+        if history_first == "delayed_live":
+            updates.pending.clear()
         await recorder.async_block_till_done()
         if not history_first:
             await updates.flush_reports()
         with patch("custom_components.registros_camaras.updates.datetime") as clock:
             clock.now.return_value = at + timedelta(seconds=20)
             await updates.recover()
+        if history_first == "delayed_live":
+            updates.pending.extend(expected)
+            if large:
+                expected = [{**row, "value": None, "status": "invalid"} for row in expected]
         if history_first:
             await updates.flush_reports()
         assert await reports(updates.feed) == expected
@@ -383,7 +397,7 @@ async def test_real_recorder_tombstones_are_not_reports(
     updates.assignments = [ASSIGNMENT]
     at = datetime.now(UTC)
     for value in ("20", "", "unknown", "unavailable"):
-        hass.states.async_set(ASSIGNMENT["entityId"], value)
+        hass.states.async_set(ASSIGNMENT["entityId"], value, {"unit_of_measurement": "°C"})
         await hass.async_block_till_done()
     hass.states.async_remove(ASSIGNMENT["entityId"])
     await hass.async_block_till_done()
@@ -414,7 +428,7 @@ async def test_real_recorder_pages_preserve_coincident_identities_across_restart
             "homeassistant.core.time.time",
             return_value=(at + timedelta(milliseconds=millis)).timestamp(),
         ):
-            hass.states.async_set(ASSIGNMENT["entityId"], str(value))
+            hass.states.async_set(ASSIGNMENT["entityId"], str(value), {"unit_of_measurement": "°C"})
             await hass.async_block_till_done()
     expected = list(updates.pending)
     updates.unsubscribe()
@@ -469,7 +483,9 @@ async def test_real_recorder_coincident_pagination_retains_identity_after_failed
     at = datetime.now(UTC).replace(microsecond=123000)
     with patch("homeassistant.core.time.time", return_value=at.timestamp()):
         for index in range(11):
-            hass.states.async_set(ASSIGNMENT["entityId"], str(20 + index % 2))
+            hass.states.async_set(
+                ASSIGNMENT["entityId"], str(20 + index % 2), {"unit_of_measurement": "°C"}
+            )
             await hass.async_block_till_done()
     expected = list(updates.pending)
     updates.unsubscribe()
@@ -523,7 +539,7 @@ async def test_real_recorder_discovers_arbitrarily_late_insertions_after_restart
     now = datetime.now(UTC).replace(microsecond=0)
     old = now - timedelta(days=365)
     with patch("homeassistant.core.time.time", return_value=now.timestamp()):
-        hass.states.async_set(ASSIGNMENT["entityId"], "21")
+        hass.states.async_set(ASSIGNMENT["entityId"], "21", {"unit_of_measurement": "°C"})
         await hass.async_block_till_done()
     with patch("custom_components.registros_camaras.updates.datetime") as clock:
         clock.now.return_value = now + timedelta(seconds=20)
@@ -531,7 +547,7 @@ async def test_real_recorder_discovers_arbitrarily_late_insertions_after_restart
     first_cursor = updates.source.data["insertions"][ASSIGNMENT["id"]]
     assert updates.source.data["cursors"][ASSIGNMENT["id"]] > int(now.timestamp() * 1000)
     with patch("homeassistant.core.time.time", return_value=old.timestamp()):
-        hass.states.async_set(ASSIGNMENT["entityId"], "19")
+        hass.states.async_set(ASSIGNMENT["entityId"], "19", {"unit_of_measurement": "°C"})
         await hass.async_block_till_done()
     updates = Updates(hass, entry, AsyncMock())
     await updates.prepare()
@@ -611,6 +627,98 @@ async def test_real_recorder_missing_coincident_prefix_cannot_renumber_delivered
         await recorder.async_add_executor_job(
             read_page, hass, ASSIGNMENT["entityId"], page.end, start + 1000, page.next
         )
+
+
+@pytest.mark.parametrize("remove_anchor", [False, True])
+async def test_real_recorder_lost_continuation_records_gap_and_recovers_later_reports(
+    recorder_db_url, hass, entry, async_setup_recorder_instance, tmp_path, remove_anchor
+):
+    from sqlalchemy import delete, select, update
+
+    from custom_components.registros_camaras.history import read_insertions, read_page
+    from homeassistant.components.recorder.db_schema import States
+    from homeassistant.components.recorder.tasks import SynchronizeTask
+    from homeassistant.components.recorder.util import session_scope
+
+    recorder = await async_setup_recorder_instance(
+        hass, {"db_url": f"sqlite:///{tmp_path / 'gap.db'}", "commit_interval": 60}
+    )
+    updates = Updates(hass, entry, AsyncMock())
+    await updates.prepare()
+    updates.assignments = [ASSIGNMENT]
+    at = datetime.now(UTC).replace(microsecond=0)
+    start = int(at.timestamp() * 1000)
+    for seconds, value in [(0, 20), (0, 21), (0, 20), (0, 21), (1, 22)]:
+        with patch("homeassistant.core.time.time", return_value=at.timestamp() + seconds):
+            hass.states.async_set(ASSIGNMENT["entityId"], str(value), {"unit_of_measurement": "°C"})
+            await hass.async_block_till_done()
+    committed = hass.loop.create_future()
+    recorder.queue_task(SynchronizeTask(committed))
+    await committed
+    insertions = await recorder.async_add_executor_job(
+        read_insertions, hass, ASSIGNMENT["entityId"], None
+    )
+    await updates.source.discover(ASSIGNMENT, insertions)
+    with patch("custom_components.registros_camaras.history.PAGE_REPORTS", 2):
+        page = await recorder.async_add_executor_job(
+            read_page, hass, ASSIGNMENT["entityId"], start, start + 10000
+        )
+    initial = [reading(ASSIGNMENT, state, state.last_updated) for state in page.states]
+    await updates.feed.append(initial)
+    await updates.source.advance(ASSIGNMENT["id"], page.end, page.next)
+    reserved = await updates.feed.reserve("before-purge", None, 1000)
+    await updates.feed.acknowledge(reserved["id"], reserved["through"])
+
+    def purge():
+        with session_scope(hass=hass) as session:
+            removed = (
+                page.next["id"]
+                if remove_anchor
+                else session.scalar(
+                    select(States.state_id)
+                    .where(States.state_id < page.next["id"])
+                    .order_by(States.state_id)
+                    .limit(1)
+                )
+            )
+            session.execute(
+                update(States).where(States.old_state_id == removed).values(old_state_id=None)
+            )
+            session.execute(delete(States).where(States.state_id == removed))
+
+    await recorder.async_add_executor_job(purge)
+    with patch("custom_components.registros_camaras.updates.datetime") as clock:
+        clock.now.return_value = at + timedelta(seconds=20)
+        assert await updates.recover()
+    assert updates.source.data["insertions"][ASSIGNMENT["id"]] == insertions.cursor
+    assert updates.diagnostics()["recorder_gaps"] == {
+        ASSIGNMENT["id"]: [{"from": start, "until": start + 1}]
+    }
+    with patch("homeassistant.core.time.time", return_value=at.timestamp() + 2):
+        hass.states.async_set(ASSIGNMENT["entityId"], "23", {"unit_of_measurement": "°C"})
+        await hass.async_block_till_done()
+    restored = Updates(hass, entry, AsyncMock())
+    await restored.prepare()
+    restored.assignments = [ASSIGNMENT]
+    with patch("custom_components.registros_camaras.updates.datetime") as clock:
+        clock.now.return_value = at + timedelta(seconds=30)
+        await restored.recover()
+    assert (await restored.feed.read(reserved["id"]))["reports"] == initial
+    following = await restored.feed.reserve("after-gap", reserved["through"], 1000)
+    assert [row["value"] for row in (await restored.feed.read(following["id"]))["reports"]] == [
+        22,
+        23,
+    ]
+    # Even an insertion-driven rewind cannot renumber the damaged group.
+    with patch("homeassistant.core.time.time", return_value=at.timestamp()):
+        hass.states.async_set(ASSIGNMENT["entityId"], "24", {"unit_of_measurement": "°C"})
+        await hass.async_block_till_done()
+    with patch("custom_components.registros_camaras.updates.datetime") as clock:
+        clock.now.return_value = at + timedelta(seconds=40)
+        await restored.recover()
+    assert (await restored.feed.index())["count"] == 4
+    assert (await restored.feed.read(reserved["id"]))["reports"] == initial
+    assert restored.diagnostics()["recorder_gaps"] == updates.diagnostics()["recorder_gaps"]
 
 
 @pytest.mark.parametrize("damage", ["missing", "replaced"])
@@ -734,7 +842,7 @@ async def test_real_recorder_dequeued_report_waits_for_commit_before_progress(
         queue(task)
 
     with patch.object(recorder, "_process_one_event", blocked):
-        hass.states.async_set(ASSIGNMENT["entityId"], "21")
+        hass.states.async_set(ASSIGNMENT["entityId"], "21", {"unit_of_measurement": "°C"})
         await asyncio.wait_for(entered.wait(), 5)
         with (
             patch.object(recorder, "queue_task", enqueue),

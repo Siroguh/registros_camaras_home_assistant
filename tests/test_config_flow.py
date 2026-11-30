@@ -10,7 +10,6 @@ from custom_components.registros_camaras.api import (
     AuthenticationError,
     CannotConnect,
     IncompatibleApi,
-    Snapshot,
 )
 from custom_components.registros_camaras.const import DEFAULT_CENTRE, DOMAIN
 from homeassistant import config_entries
@@ -122,7 +121,10 @@ async def test_reconfigure_preserves_key_and_replaces_data(hass, entry, client):
 
 
 async def test_reconfigure_moves_identity_and_rejects_duplicate_destination(hass, client):
-    with patch("custom_components.registros_camaras.async_setup_entry", return_value=True):
+    with (
+        patch("custom_components.registros_camaras.async_setup_entry", return_value=True),
+        patch("custom_components.registros_camaras.async_unload_entry", return_value=True),
+    ):
         result = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": "user"}, data=DATA
         )
@@ -141,13 +143,14 @@ async def test_reconfigure_moves_identity_and_rejects_duplicate_destination(hass
         released = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": "user"}, data=DATA
         )
-        assert released["type"] is FlowResultType.CREATE_ENTRY
+        assert released["reason"] == "already_configured"
         await hass.async_block_till_done()
         blocked = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id}, data=DATA
         )
-        assert blocked["reason"] == "already_configured"
-        assert entry.data["url"] == changed["url"]
+        assert blocked["reason"] == "reconfigure_successful"
+        assert entry.data["url"] == DATA["url"].rstrip("/")
+        await hass.async_block_till_done()
 
 
 async def test_source_archive_cannot_follow_reconfigured_destination(
@@ -181,9 +184,10 @@ async def test_source_archive_cannot_follow_reconfigured_destination(
             context={"source": "reconfigure", "entry_id": entry.entry_id},
             data={**DATA, "url": "https://other.example"},
         )
-        assert result["reason"] == "reconfigure_successful"
+        assert result["reason"] == "destination_bound"
         await hass.async_block_till_done()
-        assert entry.state is config_entries.ConfigEntryState.SETUP_RETRY
+        assert entry.state is config_entries.ConfigEntryState.LOADED
+        assert entry.data["url"] == DATA["url"].rstrip("/")
         retained = ReportFeed(hass, entry.entry_id)
         await retained.initialize()
         assert await retained.reserve("test", None, 1000) == original
@@ -199,22 +203,30 @@ async def test_source_archive_cannot_follow_reconfigured_destination(
         assert await hass.config_entries.async_unload(entry.entry_id)
 
 
-async def test_empty_source_reconfigure_reloads_and_resets_destination_cache(hass, entry, client):
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_empty_delivery_rejects_destination_change_and_remains_usable(
+    hass, entry, client, acknowledged
+):
     assert await hass.config_entries.async_setup(entry.entry_id)
     source = entry.runtime_data.updates.source
     await source.advance("assignment", 123)
     old_destination = source.data["destination"]
-    client.return_value = Snapshot({**client.return_value.raw, "revision": 99})
+    feed = entry.runtime_data.updates.feed
+    page = await feed.reserve("first", None, 1000)
+    if acknowledged:
+        await feed.acknowledge(page["id"], page["through"])
     result = await hass.config_entries.flow.async_init(
         DOMAIN,
         context={"source": "reconfigure", "entry_id": entry.entry_id},
         data={**DATA, "url": "https://new.example"},
     )
-    assert result["reason"] == "reconfigure_successful"
+    assert result["reason"] == "destination_bound"
     await hass.async_block_till_done()
     assert entry.state is config_entries.ConfigEntryState.LOADED
     source = entry.runtime_data.updates.source
-    assert source.data["destination"] != old_destination
-    assert source.data["cursors"] == {}
-    assert source.data["snapshot"]["revision"] == 99
+    assert source.data["destination"] == old_destination
+    assert source.data["cursors"] == {"assignment": 123}
+    assert await feed.reserve("first", None, 1000) == page
+    await feed.acknowledge(page["id"], page["through"])
+    assert (await feed.reserve("next", page["through"], 1000))["count"] == 0
     assert await hass.config_entries.async_unload(entry.entry_id)

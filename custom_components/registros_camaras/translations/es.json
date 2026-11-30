@@ -7,7 +7,7 @@
       "reconfigure": {"title": "Actualizar conexión", "description": "Conserva el mismo centro. Deja la clave vacía para mantenerla.", "data": {"url": "URL de la aplicación", "api_key": "Clave API (opcional)"}}
     },
     "error": {"invalid_address": "Introduce un origen HTTP(S) y un identificador de centro válido.", "invalid_auth": "La clave API no es válida o está revocada.", "cannot_connect": "No se puede conectar con la aplicación.", "incompatible_api": "El servidor, centro o versión de API no es compatible."},
-    "abort": {"already_configured": "Este servidor y centro ya están configurados."}
+    "abort": {"already_configured": "Este ID de centro ya está configurado. Cada centro debe tener una ruta de monitor única.", "destination_bound": "Este archivo de reportes está vinculado a la URL de su aplicación. Elimina esta conexión y crea una nueva para usar otra aplicación."}
   },
   "entity": {
     "sensor": {

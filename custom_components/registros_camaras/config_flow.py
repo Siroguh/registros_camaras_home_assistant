@@ -13,6 +13,7 @@ from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, Tex
 
 from .api import ApiError, AuthenticationError, IncompatibleApi, RegistrosClient, normalize_url
 from .const import CONF_CENTRE_ID, DEFAULT_CENTRE, DOMAIN
+from .report_feed import ReportFeed
 
 
 class RegistrosConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -66,11 +67,17 @@ class RegistrosConfigFlow(ConfigFlow, domain=DOMAIN):
             except ApiError:
                 errors["base"] = "cannot_connect"
             else:
+                if (
+                    entry
+                    and data[CONF_URL] != normalize_url(entry.data[CONF_URL])
+                    and await ReportFeed(self.hass, entry.entry_id).store(".capture").async_load()
+                    is not None
+                ):
+                    return self.async_abort(reason="destination_bound")
                 identity = sha256(f"{data[CONF_URL]}|{data[CONF_CENTRE_ID]}".encode()).hexdigest()
                 for other in self._async_current_entries():
                     if other.entry_id != (entry.entry_id if entry else None) and (
-                        other.data.get(CONF_URL) == data[CONF_URL]
-                        and other.data.get(CONF_CENTRE_ID) == data[CONF_CENTRE_ID]
+                        other.data.get(CONF_CENTRE_ID) == data[CONF_CENTRE_ID]
                     ):
                         return self.async_abort(reason="already_configured")
                 if entry:

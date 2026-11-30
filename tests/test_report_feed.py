@@ -78,6 +78,60 @@ async def test_reservation_stays_frozen_when_more_reports_arrive(hass):
         await feed.acknowledge(first["id"], {**first["through"], "offset": 2})
 
 
+async def test_inflight_ack_serializes_with_replacement_capture(hass, real_feed_storage):
+    feed = ReportFeed(hass, "reload")
+    await feed.append([report(1000)])
+    page = await feed.reserve("first", None, 1000)
+    entered, release, capture_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    save = feed.save
+
+    async def delayed(suffix, data):
+        if suffix == "":
+            entered.set()
+            await release.wait()
+        await save(suffix, data)
+
+    async def capture():
+        replacement = ReportFeed(hass, "reload")
+        capture_started.set()
+        await replacement.initialize()
+        await replacement.append([report(2000)])
+        return replacement
+
+    with patch.object(feed, "save", side_effect=delayed):
+        ack = asyncio.create_task(feed.acknowledge(page["id"], page["through"]))
+        await asyncio.wait_for(entered.wait(), 5)
+        append = asyncio.create_task(capture())
+        await asyncio.wait_for(capture_started.wait(), 5)
+        assert not append.done()
+        release.set()
+        await ack
+        replacement = await append
+    index = await replacement.index()
+    assert index["count"] == 2 and index["acknowledged"] == page["through"]
+    assert (await replacement.read(page["id"]))["reports"] == [report(1000)]
+    next_page = await replacement.reserve("next", page["through"], 1000)
+    assert (await replacement.read(next_page["id"]))["reports"] == [report(2000)]
+
+
+@pytest.mark.parametrize("history_first", [False, True])
+async def test_missing_unit_replay_preserves_frozen_first_observation(hass, history_first):
+    feed = ReportFeed(hass, "units")
+    live = report(1000)
+    missing = {**live, "value": None, "status": "invalid"}
+    uncertain = frozenset({(live["assignmentId"], live["sourceEventId"])})
+    first, second = (missing, live) if history_first else (live, missing)
+    await feed.append([first], uncertain_units=uncertain if history_first else frozenset())
+    page = await feed.reserve("first", None, 1000)
+    await feed.acknowledge(page["id"], page["through"])
+    replacement = ReportFeed(hass, "units")
+    await replacement.initialize()
+    await replacement.append([second], uncertain_units=frozenset() if history_first else uncertain)
+    await replacement.append([report(2000)])
+    assert (await replacement.read(page["id"]))["reports"] == [first]
+    assert (await replacement.index())["count"] == 2
+
+
 async def test_history_seeks_bounded_blocks_and_keeps_late_reports_and_cutoffs(
     hass, real_feed_storage
 ):

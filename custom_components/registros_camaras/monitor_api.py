@@ -67,9 +67,9 @@ class MonitorView(HomeAssistantView):
         entries = [
             entry
             for entry in self.hass.config_entries.async_entries(DOMAIN)
-            if entry.state is ConfigEntryState.LOADED and entry.data[CONF_CENTRE_ID] == source_id
+            if entry.data[CONF_CENTRE_ID] == source_id
         ]
-        if len(entries) != 1:
+        if len(entries) != 1 or entries[0].state is not ConfigEntryState.LOADED:
             raise web.HTTPServiceUnavailable
         return entries[0].runtime_data.updates.feed
 

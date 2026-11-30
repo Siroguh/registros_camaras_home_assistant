@@ -19,6 +19,7 @@ class SourceState:
         self.centre_id = centre_id
         self.lock = asyncio.Lock()
         self.data: dict = {}
+        self.gaps: dict[str, list[dict]] = {}
         self.final_pending = False
 
     async def initialize(self) -> None:
@@ -74,16 +75,26 @@ class SourceState:
         ):
             raise HomeAssistantError("Invalid Recorder page position")
         if value["destination"] != self.destination:
-            if index["count"]:
-                raise HomeAssistantError("Source archive belongs to another destination")
-            value = {
-                "destination": self.destination,
-                "cursors": {},
-                "insertions": {},
-                "positions": {},
-            }
+            raise HomeAssistantError("Source archive belongs to another destination")
         await self.feed.save(".capture", value)
         self.data = value
+        gaps = await self.feed.store(".gaps").async_load()
+        if gaps is not None:
+            if not isinstance(gaps, dict) or any(
+                not isinstance(key, str)
+                or not isinstance(spans, list)
+                or any(
+                    not isinstance(span, dict)
+                    or span.keys() != {"from", "until"}
+                    or type(span["from"]) is not int
+                    or type(span["until"]) is not int
+                    or not 0 <= span["from"] < span["until"]
+                    for span in spans
+                )
+                for key, spans in gaps.items()
+            ):
+                raise HomeAssistantError("Invalid Recorder gaps")
+            self.gaps = gaps
         cached = await self.feed.store(".dashboard").async_load()
         if isinstance(cached, dict) and cached.get("destination") == self.destination:
             for key, decode in (
@@ -152,6 +163,35 @@ class SourceState:
                 },
             )
             self.data = {**self.data, "cursors": cursors, "positions": positions}
+
+    async def record_gap(self, assignment_id: str, start: int, until: int) -> None:
+        """Persist uncertainty before moving past an unverifiable occurrence group."""
+        async with self.lock:
+            if self.feed.hass.state is CoreState.stopping:
+                return
+            spans = sorted(
+                [*self.gaps.get(assignment_id, []), {"from": start, "until": until}],
+                key=lambda span: span["from"],
+            )
+            merged = []
+            for span in spans:
+                if merged and span["from"] <= merged[-1]["until"]:
+                    merged[-1]["until"] = max(merged[-1]["until"], span["until"])
+                else:
+                    merged.append(dict(span))
+            gaps = {**self.gaps, assignment_id: merged}
+            await self.feed.save(".gaps", gaps)
+            self.gaps = gaps
+
+    def recovery_window(self, assignment_id: str, start: int, end: int) -> tuple[int, int]:
+        # A rewind must not renumber previously delivered coincident identities.
+        for span in self.gaps.get(assignment_id, []):
+            if span["until"] <= start:
+                continue
+            if span["from"] > start:
+                return start, min(end, span["from"])
+            start = span["until"]
+        return start, end
 
     async def discover(self, assignment: dict, page) -> None:
         """Persist the rewind together with discovery progress before reading reports."""

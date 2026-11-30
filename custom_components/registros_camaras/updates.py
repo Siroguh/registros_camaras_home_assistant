@@ -350,7 +350,10 @@ class Updates:
             start = self.source.data["cursors"].get(assignment["id"], assignment["historyFrom"])
             # The indexed native reader caps actual rows, not elapsed time. An empty
             # interval (including epoch -> retained history) costs one bounded query.
-            end = target
+            original_start = start
+            start, end = self.source.recovery_window(assignment["id"], start, target)
+            if start != original_start:
+                await self.source.advance(assignment["id"], start)
             if end <= start:
                 continue
             try:
@@ -363,18 +366,36 @@ class Updates:
                     self.source.data["positions"].get(assignment["id"]),
                 )
             except HistoryUnavailable:
-                self.recovery_error = "Recorder continuation unavailable; recovery pending"
+                position = self.source.data["positions"].get(assignment["id"])
+                if position is None:
+                    raise
+                # A continuation exists only inside the current millisecond bucket.
+                lost_at = start
+                await self.source.record_gap(assignment["id"], lost_at, lost_at + 1)
+                await self.source.advance(assignment["id"], lost_at + 1)
+                self.recovery_error = "Recorder continuation lost; gap retained in diagnostics"
+                more = True
                 continue
             end = page.end
             rows = []
+            uncertain_units = set()
+            captured = {(row["assignmentId"], row["sourceEventId"]): row for row in self.pending}
             for state, occurrence in zip(page.states, page.occurrences, strict=True):
                 if not start <= int(state.last_updated.timestamp() * 1000) < target:
                     continue
                 row = reading(assignment, state, state.last_updated)
                 if occurrence:
                     row["sourceEventId"] += f":occurrence:{occurrence}"
+                if "unit_of_measurement" not in state.attributes:
+                    identity = (row["assignmentId"], row["sourceEventId"])
+                    if identity in captured:
+                        row = deepcopy(captured[identity])
+                    else:
+                        uncertain_units.add(identity)
+                        if row["status"] == "valid":
+                            row = {**row, "status": "invalid", "value": None}
                 rows.append(row)
-            await self.feed.append(rows)
+            await self.feed.append(rows, uncertain_units=frozenset(uncertain_units))
             # If this metadata write fails, replay deduplicates already retained reports.
             await self.source.advance(assignment["id"], end, page.next)
             more = more or page.next is not None or end < target
@@ -405,4 +426,5 @@ class Updates:
             "capture_overflows": self.unrecoverable_reports,
             "dashboard_cache_pending": self.snapshot_pending is not None,
             "dashboard_cache_error": self.cache_error,
+            "recorder_gaps": deepcopy(self.source.gaps),
         }

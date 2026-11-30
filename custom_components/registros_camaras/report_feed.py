@@ -182,8 +182,13 @@ class ReportFeed:
     def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
         self.hass = hass
         self.key = f"registros_camaras.feed.{entry_id}"
-        self.lock = asyncio.Lock()
+        # Requests may outlive their config entry. Every instance using this storage
+        # key must share the same lock, including replacement instances after reload.
+        self.lock = hass.data.setdefault("registros_camaras.feed_locks", {}).setdefault(
+            self.key, asyncio.Lock()
+        )
         self.final_reports: list[dict] = []
+        self.final_uncertain: set[tuple[str, str]] = set()
         self.final_pending = False
 
     def store(self, suffix: str = "") -> Store:
@@ -266,13 +271,16 @@ class ReportFeed:
         await self.save(f".blocks/{key}", value)
         return key
 
-    async def append(self, reports: list[dict]) -> None:
+    async def append(
+        self, reports: list[dict], *, uncertain_units: frozenset[tuple[str, str]] = frozenset()
+    ) -> None:
         if len(reports) > PAGE_SIZE:
             raise FeedConflict("Report append exceeds page size")
         for report in reports:
             validate_report(report)
         if self.hass.state is CoreState.stopping:
             self.final_reports.extend(deepcopy(reports))
+            self.final_uncertain.update(uncertain_units)
             if not self.final_pending:
                 self.final_pending = True
                 self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_FINAL_WRITE, self.final_write)
@@ -300,16 +308,34 @@ class ReportFeed:
                         or any(
                             not block_key(identity)
                             or not identity.startswith(shard)
-                            or not block_key(fingerprint)
+                            or not isinstance(fingerprint, dict)
+                            or fingerprint.keys() != {"report", "observation", "uncertainUnit"}
+                            or not block_key(fingerprint["report"])
+                            or not block_key(fingerprint["observation"])
+                            or type(fingerprint["uncertainUnit"]) is not bool
                             for identity, fingerprint in values.items()
                         )
                     ):
                         raise HomeAssistantError("Invalid source identity index")
                 identities = shards[shard]
-                fingerprint = digest(report)
+                fingerprint = {
+                    "report": digest(report),
+                    "observation": digest(
+                        {k: v for k, v in report.items() if k not in {"value", "status"}}
+                    ),
+                    "uncertainUnit": (report["assignmentId"], report["sourceEventId"])
+                    in uncertain_units,
+                }
                 if key in identities:
-                    if identities[key] != fingerprint:
+                    previous = identities[key]
+                    if previous["report"] != fingerprint["report"] and not (
+                        previous["observation"] == fingerprint["observation"]
+                        and (previous["uncertainUnit"] or fingerprint["uncertainUnit"])
+                    ):
                         raise FeedConflict("Conflicting report identity")
+                    # Recorder can omit oversized attributes. The first committed
+                    # observation remains immutable, including in reserved pages.
+                    # Missing units never turn an unknown measurement into Celsius.
                     continue
                 identities[key] = fingerprint
                 added.append(deepcopy(report))
@@ -368,9 +394,10 @@ class ReportFeed:
     async def final_write(self, _) -> None:
         while self.final_reports:
             page = self.final_reports[:PAGE_SIZE]
-            await self.append(page)
+            await self.append(page, uncertain_units=frozenset(self.final_uncertain))
             del self.final_reports[: len(page)]
         self.final_pending = False
+        self.final_uncertain.clear()
 
     async def reserve(self, request_id: str, after: dict | None, limit: int) -> dict:
         if not isinstance(request_id, str) or not 0 < len(request_id) <= 200:
