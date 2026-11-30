@@ -29,6 +29,7 @@ from homeassistant.exceptions import HomeAssistantError
 from .report_feed import digest
 
 PAGE_REPORTS = 1000
+GAPS_PER_QUERY = 64
 
 
 class HistoryUnavailable(HomeAssistantError):
@@ -164,6 +165,18 @@ def prefix_size(session, metadata_id: int, at: float, state_id: int) -> int:
     )
 
 
+def bounded_statement(stmt, begin: float, finish: float, retained, limit: int):
+    from homeassistant.components.recorder.db_schema import States
+
+    return stmt + (
+        lambda query: query.where(
+            States.last_updated_ts >= begin,
+            States.last_updated_ts < finish,
+            retained,
+        ).limit(limit)
+    )
+
+
 def read_page(
     hass: HomeAssistant,
     entity_id: str,
@@ -173,7 +186,7 @@ def read_page(
     gaps: list[dict] | None = None,
 ) -> HistoryPage:
     """Read a bounded page, continuing coincident groups by native row identity."""
-    from sqlalchemy import and_, func, or_, select, tuple_
+    from sqlalchemy import and_, func, or_, select, true, tuple_
 
     from homeassistant.components.recorder import get_instance
     from homeassistant.components.recorder.db_schema import States
@@ -219,7 +232,6 @@ def read_page(
             None,
             recorder.database_engine.optimizer.slow_dependent_subquery,
         )
-        limit = PAGE_REPORTS + 1
         stmt += lambda query: (
             query.add_columns(
                 States.state_id,
@@ -228,32 +240,49 @@ def read_page(
             )
             .order_by(None)
             .order_by(States.last_updated_ts, States.state_id)
-            .limit(limit)
         )
         if after is not None:
             after_at, after_id = after["at"], after["id"]
             stmt += lambda query: query.where(
                 tuple_(States.last_updated_ts, States.state_id) > tuple_(after_at, after_id)
             )
-        if gaps:
-            epoch = datetime(1970, 1, 1, tzinfo=UTC)
-            # Match the exact datetime microsecond used by sourceEventId. These
-            # exclusions also apply to rewinds after new, late Recorder insertions.
+        epoch = datetime(1970, 1, 1, tzinfo=UTC)
+        lower, upper = recorder_boundary(start), recorder_boundary(end)
+        bounds = sorted(
+            (begin, finish)
+            for gap in gaps or []
+            if (finish := datetime_boundary(epoch + timedelta(microseconds=gap["untilMicros"])))
+            > lower
+            and (begin := datetime_boundary(epoch + timedelta(microseconds=gap["fromMicros"])))
+            < upper
+        )
+        rows = []
+        # Bound both expression depth and bind parameters, even on an epoch rewind.
+        # Partition at exact gap boundaries, retaining one shared report-page budget.
+        for offset in range(0, max(1, len(bounds)), GAPS_PER_QUERY):
+            part = bounds[offset : offset + GAPS_PER_QUERY]
+            begin = max(lower, bounds[offset][0]) if offset else lower
+            following = offset + GAPS_PER_QUERY
+            finish = bounds[following][0] if following < len(bounds) else upper
             retained = and_(
+                true(),
                 *(
                     or_(
-                        States.last_updated_ts
-                        < datetime_boundary(epoch + timedelta(microseconds=gap["fromMicros"])),
-                        States.last_updated_ts
-                        >= datetime_boundary(epoch + timedelta(microseconds=gap["untilMicros"])),
+                        States.last_updated_ts < gap_start,
+                        States.last_updated_ts >= gap_end,
                     )
-                    for gap in gaps
+                    for gap_start, gap_end in part
+                ),
+            )
+            limit = PAGE_REPORTS + 1 - len(rows)
+            piece = bounded_statement(stmt, begin, finish, retained, limit)
+            rows.extend(
+                execute_stmt_lambda_element(
+                    session, piece, None, datetime.fromtimestamp(end / 1000, UTC), orm_rows=False
                 )
             )
-            stmt += lambda query: query.where(retained)
-        rows = execute_stmt_lambda_element(
-            session, stmt, None, datetime.fromtimestamp(end / 1000, UTC), orm_rows=False
-        )
+            if len(rows) > PAGE_REPORTS:
+                break
         selected = rows[:PAGE_REPORTS]
         groups = _sorted_states_to_dict(
             selected,

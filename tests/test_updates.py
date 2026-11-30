@@ -740,6 +740,55 @@ async def test_real_recorder_lost_continuation_records_gap_and_recovers_later_re
     assert restored.diagnostics()["recorder_gaps"] == updates.diagnostics()["recorder_gaps"]
 
 
+async def test_real_recorder_thousand_gaps_keep_queries_bounded_on_rewind_and_later_pages(
+    recorder_db_url, hass, async_setup_recorder_instance, tmp_path
+):
+    from custom_components.registros_camaras.history import read_page
+    from homeassistant.components.recorder.tasks import SynchronizeTask
+
+    recorder = await async_setup_recorder_instance(
+        hass, {"db_url": f"sqlite:///{tmp_path / 'many-gaps.db'}", "commit_interval": 60}
+    )
+    at = datetime.now(UTC).replace(microsecond=0)
+    micros = int(at.timestamp()) * 1_000_000
+    gaps = [{"fromMicros": micros + n * 2, "untilMicros": micros + n * 2 + 1} for n in range(1000)]
+    retained = []
+    for n, delta in enumerate([0, 1, 126, 127, 128, 129, 1998, 1999, 3001, 10_000_001]):
+        instant = at + timedelta(microseconds=delta)
+        with patch("homeassistant.core.time.time", return_value=instant.timestamp()):
+            hass.states.async_set(ASSIGNMENT["entityId"], str(n), {"unit_of_measurement": "°C"})
+            await hass.async_block_till_done()
+        if delta % 2 or delta > 2000:
+            state = hass.states.get(ASSIGNMENT["entityId"])
+            retained.append(reading(ASSIGNMENT, state, state.last_updated))
+    committed = hass.loop.create_future()
+    recorder.queue_task(SynchronizeTask(committed))
+    await committed
+    start = int(at.timestamp() * 1000)
+    end = start + 11000
+    # Historical exclusions entirely before the window must not grow SQL depth.
+    later = await recorder.async_add_executor_job(
+        read_page, hass, ASSIGNMENT["entityId"], start + 10000, end, None, gaps
+    )
+    assert [reading(ASSIGNMENT, state, state.last_updated) for state in later.states] == retained[
+        -1:
+    ]
+    recovered, after = [], None
+    with patch("custom_components.registros_camaras.history.PAGE_REPORTS", 2):
+        for _ in range(10):
+            page = await recorder.async_add_executor_job(
+                read_page, hass, ASSIGNMENT["entityId"], start, end, after, gaps
+            )
+            assert len(page.states) <= 2
+            recovered.extend(
+                reading(ASSIGNMENT, state, state.last_updated) for state in page.states
+            )
+            start, after = page.end, page.next
+            if start == end and after is None:
+                break
+    assert recovered == retained
+
+
 @pytest.mark.parametrize("damage", ["missing", "replaced"])
 async def test_real_recorder_insertion_anchor_reset_durably_rewinds_before_resuming(
     recorder_db_url, hass, entry, async_setup_recorder_instance, tmp_path, real_storage, damage
